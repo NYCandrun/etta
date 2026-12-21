@@ -526,7 +526,7 @@ Then say what you want ("teach me calculus", "quiz me", "what should I study tod
 
 ## Where things stand
 
-- The engine passes its full test suite, about 2,500 tests, which is kept with the build tools and the curriculum sources in a separate development repository.
+- The engine passes its full test suite, about 2,900 tests, which is kept with the build tools and the curriculum sources in a separate development repository.
 - The teaching was tested with simulated learners over many sittings, and a first round of fixes from that test is included here. Those fixes have not been tested again in full sittings.
 - Keeping one record across devices has been run once against Claude's real artifact store, with a simulated learner.
 - No real learner has used Etta yet, and it has not been tried in Cowork.

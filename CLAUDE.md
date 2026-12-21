@@ -39,7 +39,7 @@ Files you write for the engine (a quiz, answers, a note) go in a scratch folder 
 
 - **"What is this?"** Explain from `README.md`, then offer to start.
 - **Installing Etta in Cowork, Claude Code or a claude.ai chat.** The steps are in `README.md`; the files to upload are in `downloads/`.
-- **Changing the plugin or the skill.** Say first that this repository holds only the finished files. The tests (about 2,500 of them), the packaging tool and the curriculum sources are kept in a separate development repository, so a change made here is untested, and the packaged files in `downloads/` will no longer match the source. Make the change only if they still want it, and do not present it as checked.
+- **Changing the plugin or the skill.** Say first that this repository holds only the finished files. The tests (about 2,900 of them), the packaging tool and the curriculum sources are kept in a separate development repository, so a change made here is untested, and the packaged files in `downloads/` will no longer match the source. Make the change only if they still want it, and do not present it as checked.
 - **Committing or pushing.** Only when asked.
 
 ## What is known to work, and what is not
