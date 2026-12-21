@@ -4,7 +4,7 @@ This file is read at the start of every Claude session opened in this repository
 
 ## What this repository is
 
-Etta is an adaptive maths and physics tutor that runs inside Claude. It takes a learner from foundational algebra to university-level astrophysics over months, one concept at a time. This repository holds the finished plugin and skill, ready to use, and nothing else: no tests, no build tools, no app code. `README.md` explains the project for people; `index.md` lists every folder and file.
+Etta is an adaptive math and physics tutor that runs inside Claude. It takes a learner from foundational algebra to university-level astrophysics over months, one concept at a time. This repository holds the finished plugin and skill, ready to use, and nothing else: no tests, no build tools, no app code. `README.md` explains the project for people; `index.md` lists every folder and file.
 
 Two parts do the work:
 

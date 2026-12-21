@@ -1,6 +1,6 @@
 # Etta
 
-Etta is an adaptive maths and physics tutor that runs inside Claude. It takes a learner from foundational algebra to university-level astrophysics, one concept at a time, over months of short sittings.
+Etta is an adaptive math and physics tutor that runs inside Claude. It takes a learner from foundational algebra to university-level astrophysics, one concept at a time, over months of short sittings.
 
 This repository holds the finished Etta plugin for Claude, the tutor skill inside it, and the packaged files for installing them.
 
