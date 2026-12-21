@@ -23,7 +23,7 @@ Unless the person asks for something else (see "When the person wants something 
    ```
 
    One engine command at a time, each in a call of its own, exactly as the skill says.
-3. **Write in American English, always,** as the skill's "Voice" section says: spelling, terms and dates, whatever spelling the person uses.
+3. **Write in American English, always,** as the skill's "Voice" section says: spelling, terms and dates. A learner who writes in British English is not corrected.
 4. **Find the learner's record first,** as "First, every time" and "Finding the record" in the skill say, by running `open`. Then tell the learner what today's sitting holds, or, for a new learner, ask "Have you used Etta before?" and take them through setup.
 
 ## Where the learner's record goes
