@@ -79,6 +79,7 @@ The engine's modules, by what they look after:
 | `transfer.py` | Export and import of a whole record |
 | `sync.py`, `synccmds.py`, `syncsteps.py`, `syncstate.py`, `syncids.py`, `syncpack.py`, `partkeys.py`, `syncsave.py`, `syncload.py`, `syncjoin.py` | The shared record: packing the record into parts, saving, loading, and joining a folder to a record |
 | `replay.py`, `replayaside.py` | Adding one device's work on top of another's when both studied before either saved |
+| `american.py` | What counts as British English; a quiz written with any is refused |
 
 The curriculum, 550 concepts and 43 projects:
 
