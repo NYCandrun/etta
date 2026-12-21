@@ -1,0 +1,11 @@
+# A learner's record never belongs in this repository: it is public.
+/Etta/
+/etta-records/
+etta.json
+state.json
+state.json.bak
+.etta-sync/
+/scratch/
+__pycache__/
+*.pyc
+.DS_Store

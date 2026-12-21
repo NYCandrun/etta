@@ -1,0 +1,218 @@
+"""Lesson bookkeeping and the tutor's notes about the learner.
+
+The tutor (Claude) teaches in chat; these functions record what happened:
+  start     the learner began a lesson on a concept (a lesson the learner asked for
+            with `next` is then taken off the list of requests)
+  done      the lesson finished: lesson XP (once per concept, and never for a
+            concept already completed: "teach me again" earns nothing), the
+            day streak, badges, how much re-explaining it took, and optionally
+            a notes file the learner can keep (lessons/<domain>/<id>-<title>.md)
+  add_note  one short observation about the learner, kept for later briefs, or
+            (preference=True) a preference the learner stated, kept apart so
+            that teaching notes never push it out
+
+Each function changes the state and saves it with one store.commit.
+"""
+
+from . import clock
+from . import constants as C
+from . import gamify, session, store
+from .errors import EttaError
+
+# Bounds on what `lesson done` records about re-explaining (words, not engine numbers).
+EXPLAIN_RUNGS_MAX = 9          # more rungs than any explain ladder has
+STRATEGY_MAX_CHARS = 40        # "analogy", "worked example", ...
+ELLIPSIS = "\u2026"             # the single character "..."
+
+
+def start(home, state, cur, cid, now):
+    """Mark a lesson as begun. Refused (E_LOCKED) while the concept is locked.
+
+    The result carries "first_lesson": true while no concept has a finished lesson
+    (placement, test-outs and checks finish none), so the tutor knows to explain how a
+    lesson runs. A request for this lesson (`next`) is met, so it leaves the list.
+    """
+    today = clock.today(state.get("settings"), now)
+    meta = cur.meta(cid)
+    _refuse_if_locked(state, cur, meta, today)
+    first = not any(isinstance(row, dict) and row.get("lesson_done")
+                    for row in (state.get("concepts") or {}).values())
+    row = store.row(state, cid)
+    if not row.get("lesson_started"):
+        row["lesson_started"] = today.isoformat()
+        store.set_row(state, cid, row)
+    drop_request(state, cid, "lesson")
+    saved = store.commit(home, state, "lesson_start", {"concept": cid}, now)
+    out = {"concept": {"id": cid, "title": meta["title"]}, "dirty": saved["dirty"]}
+    if first:
+        out["first_lesson"] = True
+    return out
+
+
+def drop_request(state, cid, kind):
+    """Take the learner's request for this lesson or test-out off the list once it is met.
+    Changes `state` only; returns True when there was one."""
+    requests = state.get("requests")
+    if not isinstance(requests, list):
+        return False
+    kept = [item for item in requests
+            if not (isinstance(item, dict) and item.get("id") == cid and item.get("kind") == kind)]
+    if len(kept) == len(requests):
+        return False
+    state["requests"] = kept
+    return True
+
+
+def done(home, state, cur, cid, now, rungs=0, worked=None, notes_text=None):
+    """Mark a lesson as finished.
+
+    `rungs` is how many re-explanations the learner needed and `worked` the
+    strategy that finally landed ("analogy", "scaffold", ...); they are stored
+    only when rungs > 0. `notes_text` is the tutor's lesson summary: it is
+    written to a notes file under a small header.
+    A lesson on a concept already quizzed and completed is a re-teach ("teach
+    me again"): it is recorded, but earns no lesson XP; "again" is true.
+    Returns {"concept", "xp", "notes_path", "dirty"}, plus "again", "level"
+    when the XP reached a new level, and "badges" newly earned.
+    """
+    today = clock.today(state.get("settings"), now)
+    today_text = today.isoformat()
+    meta = cur.meta(cid)
+    row = store.row(state, cid)
+    again = (row["attempts"] > 0
+             and session.status(state, cur, cid, today)["status"] == "completed")
+    if not row.get("lesson_started"):
+        # Finishing a lesson that was never started is fine, but not on a locked concept.
+        _refuse_if_locked(state, cur, meta, today)
+        row["lesson_started"] = today_text
+    row["lesson_done"] = today_text
+
+    rungs = max(0, min(EXPLAIN_RUNGS_MAX, int(rungs or 0)))
+    strategy = clip(" ".join(str(worked or "").lower().split()), STRATEGY_MAX_CHARS)
+    if rungs > 0:
+        explain = dict(row.get("explain") or {})   # keeps an earlier "worked" if none is given now
+        explain["rungs"] = rungs
+        if strategy:
+            explain["worked"] = strategy
+        row["explain"] = explain
+    store.set_row(state, cid, row)
+
+    level_before = gamify.level(_xp_total(state))["level"]
+    grant = None
+    if not again:
+        grant = gamify.award_once_concept(state, cid, "l", C.LESSON_XP, "lesson:" + cid, today)
+    earned = [grant] if grant else []
+    gamify.touch_streak(state, today)
+    badges = gamify.check_badges(state, cur, today, event={"type": "lesson", "concept": cid})
+
+    # The notes file goes first: if the save below fails, a stray notes file is harmless.
+    notes_path = None
+    if notes_text and notes_text.strip():
+        relpath = "lessons/%s/%s-%s.md" % (meta["domain"], cid, store.slug(meta["title"]))
+        text = _notes_header(cur, cid, today_text) + notes_text.strip() + "\n"
+        notes_path = store.write_text(home, relpath, text)
+
+    payload = {"concept": cid, "rungs": rungs, "worked": strategy or None,
+               "xp": sum(item["amount"] for item in earned)}
+    if again:
+        payload["again"] = True
+    if badges:
+        payload["badges"] = [badge["id"] for badge in badges]
+    saved = store.commit(home, state, "lesson_done", payload, now)
+
+    out = {"concept": {"id": cid, "title": meta["title"]},
+           "xp": earned,
+           "notes_path": notes_path,
+           "dirty": saved["dirty"] + ([notes_path] if notes_path else [])}
+    if again:
+        out["again"] = True
+    level_now = gamify.level(_xp_total(state))
+    if level_now["level"] != level_before:
+        out["level"] = level_now
+    if badges:
+        out["badges"] = badges
+    return out
+
+
+def add_note(home, state, text, now, preference=False):
+    """Keep one observation about the learner (newest first, NOTES_KEPT at most).
+
+    With `preference`, the text is something the learner asked for ("no more than three
+    questions at a time"): it is kept in learner["preferences"] (newest first,
+    PREFERENCES_KEPT at most), apart from the teaching notes, so that a run of notes
+    never pushes it out. Text longer than the limit (NOTE_MAX_CHARS, or
+    PREFERENCE_MAX_CHARS for a preference) is refused, never cut: a cut note can lose
+    the date or the next step it was written to keep.
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        raise EttaError("E_EMPTY_NOTE", "The note has no text.",
+                        "Put one plain sentence about the learner in the file and run note again.")
+    if preference:
+        _refuse_if_long(text, C.PREFERENCE_MAX_CHARS, "preference",
+                        "Shorten it to what the learner asked for, in their own words where you can, "
+                        "then run note --preference again.")
+        key, kept_at_most, event = "preferences", C.PREFERENCES_KEPT, "preference"
+    else:
+        _refuse_if_long(text, C.NOTE_MAX_CHARS, "note",
+                        "Shorten it, with any date or agreed next step first, or split it into two "
+                        "notes, then run note again.")
+        key, kept_at_most, event = "notes", C.NOTES_KEPT, "note"
+    today_text = clock.today(state.get("settings"), now).isoformat()
+    learner = state.setdefault("learner", {})
+    # Saying the same thing again moves it to the top instead of repeating it.
+    earlier = [item for item in learner.get(key) or [] if isinstance(item, dict)]
+    kept = [item for item in earlier if item.get("text") != text]
+    entry = {"date": today_text, "text": text}
+    learner[key] = ([entry] + kept)[:kept_at_most]
+    dropped = ([entry] + kept)[kept_at_most:]
+    saved = store.commit(home, state, event, {"text": text}, now)
+    out = {event: entry, key: len(learner[key]), "dirty": saved["dirty"]}
+    if preference and dropped:
+        out["dropped"] = [item.get("text") for item in dropped]   # the oldest, now forgotten
+    return out
+
+
+def _refuse_if_long(text, limit, what, fix):
+    if len(text) > limit:
+        raise EttaError("E_NOTE_TOO_LONG",
+                        "The %s is %d characters; at most %d are kept. Nothing was saved."
+                        % (what, len(text), limit), fix)
+
+
+def clip(text, limit):
+    """`text` cut to at most `limit` characters, ending in an ellipsis when cut."""
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip() + ELLIPSIS
+
+
+def _xp_total(state):
+    return (state.get("xp") or {}).get("total") or 0
+
+
+def _refuse_if_locked(state, cur, meta, today):
+    info = session.status(state, cur, meta["id"], today)
+    if info["status"] != "locked":
+        return
+    needs = ", ".join(cur.meta(pid)["title"] for pid in info["blocked_by"])
+    raise EttaError(
+        "E_LOCKED",
+        "%s is locked: the learner does not yet hold %s." % (meta["title"], needs),
+        "Teach or review the prerequisite first (session shows what is next)"
+        + session.testout_offer(state, cur, meta["id"], today))
+
+
+def _notes_header(cur, cid, today_text):
+    """Title, where the concept sits, the date and its learning objectives."""
+    concept = cur.concept(cid)
+    domain_title = concept["domain"]
+    for entry in cur.domains():
+        if entry["domain"] == concept["domain"]:
+            domain_title = entry["display_name"]
+    lines = ["# " + concept["title"], "",
+             "%s \u00b7 %s \u00b7 %s \u00b7 %s" % (domain_title, concept["module_title"], cid, today_text),
+             "", "**You will be able to:**"]
+    lines.extend("- " + objective for objective in concept["learning_objectives"])
+    lines.extend(["", "---", "", ""])
+    return "\n".join(lines)
