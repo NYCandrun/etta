@@ -7,6 +7,8 @@ Every call prints exactly one JSON object:
   success                        {"ok": true, ...}                              exit 0
   a failure the tutor can fix    {"ok": false, "code", "message", "fix"}        exit 2
   anything unexpected            {"ok": false, "code": "E_INTERNAL", ...}       exit 1
+A failure that comes after the command saved a change also carries "saved": true and
+"saved_seq": the learner's record holds that change.
 
 Commands that change the learner's folder list the files they wrote under
 "dirty" and the files they deleted under "removed" (paths relative to the
@@ -25,8 +27,8 @@ when its .etta-sync/link.json exists. On a linked folder only:
     the placement quiz, import, rebuild --apply, and open when it records a curriculum
     upgrade) adds
     "sync": {"step": the write that saves it}; a step toward a recorded change
-    (quiz new, quiz submit, quiz discard, lesson start, project brief, chart,
-    dashboard) adds "sync": "later"; while an earlier save's outcome is unknown,
+    (quiz new, quiz submit, quiz discard, lesson start, lesson notes, project brief,
+    chart, dashboard) adds "sync": "later"; while an earlier save's outcome is unknown,
     either adds "sync": {"then": "sync next --check"}
   - open and status add "sync": {"linked", "unsaved", "unknown_outcome"}
   - the `sync` commands (sync next, status, page, link, unlink, sitting-file,
@@ -80,7 +82,7 @@ from ettalib.errors import EttaError  # noqa: E402
 
 QUIZ_STYLES = ("sheet", "one")
 MATH_STYLES = ("latex", "plain")
-UTC_OFFSET_RANGE = (-720, 840)        # minutes east of UTC: UTC-12 to UTC+14
+UTC_OFFSET_RANGE = C.UTC_OFFSET_RANGE  # minutes east of UTC: UTC-12 to UTC+14 (the record's shape reads it too)
 INTERESTS_KEPT = 8
 LOCKED_PROJECTS_SHOWN = 5
 ROWS_SHOWN = 20                       # differing concept ids listed by `rebuild`
@@ -181,11 +183,35 @@ def read_text(path):
                         "Write the file (UTF-8) with a file-writing tool and pass its path.")
 
 
+class _RepeatedKey(Exception):
+    """A JSON object in a file gives one key twice."""
+
+
+def _no_repeated_keys(pairs):
+    """The object a JSON file gives, as json.loads would build it, unless a key comes twice:
+    json.loads would keep the last value and drop the first without a word, so an answer or
+    a judgment could be replaced unseen."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _RepeatedKey(key)
+        out[key] = value
+    return out
+
+
+def _repeated_key_error(path, exc):
+    return EttaError("E_BAD_FILE", "%s gives the key %s more than once." % (path, json.dumps(str(exc))),
+                     "Give each key one entry and run the command again. Nothing was changed.")
+
+
 def read_json(path):
-    """The JSON a file holds, made saveable; E_BAD_FILE when it cannot be read or is not valid JSON."""
+    """The JSON a file holds, made saveable; E_BAD_FILE when it cannot be read, is not valid
+    JSON, or gives one key of an object twice."""
     text = read_text(path)
     try:
-        return saveable(json.loads(text))
+        return saveable(json.loads(text, object_pairs_hook=_no_repeated_keys))
+    except _RepeatedKey as exc:
+        raise _repeated_key_error(path, exc)
     except (ValueError, RecursionError) as exc:
         raise EttaError("E_BAD_FILE", "%s is not valid JSON: %s." % (path, exc),
                         "Rewrite the file with a file-writing tool (not echo through the shell) "
@@ -212,7 +238,9 @@ def read_words(path):
     "value", or simply the file's text."""
     text = read_text(path)
     try:
-        data = saveable(json.loads(text))
+        data = saveable(json.loads(text, object_pairs_hook=_no_repeated_keys))
+    except _RepeatedKey as exc:
+        raise _repeated_key_error(path, exc)
     except (ValueError, RecursionError):
         return text.strip()
     if isinstance(data, dict):
@@ -240,7 +268,10 @@ def status_payload(call):
     learner = state.get("learner") or {}
     first_run = not (state.get("onboarding") or {}).get("complete")
     pending = quizflow.status(call.home, state, call.now)
-    resume = None if first_run else session.resume(state, cur, today, pending=pending)
+    # A stray copy of a quiz that is already recorded is shown, to be cleared, but it is not
+    # something to pick up again.
+    resume = None if first_run else session.resume(
+        state, cur, today, pending=None if pending.get("already_recorded") else pending)
     if "questions" in pending:
         pending["n"] = len(pending.pop("questions"))   # `quiz status` returns the questions themselves
     out = {
@@ -257,6 +288,10 @@ def status_payload(call):
         "projects_available": [{"id": item["id"], "title": item["title"]}
                                for item in projects.available(state, cur, today)],
     }
+    if pending.get("saved"):
+        # An expired quiz is not one to pick up, but the answers saved for it are lost: said.
+        out["expired_quiz"] = {key: value for key, value in pending.items() if key not in ("pending", "expired")}
+        out["expired_quiz"]["quiz_id"] = pending["expired"]
     out.update(_learner_notes(learner))
     if not first_run:
         out["standing"] = standing(state, cur, today)
@@ -395,11 +430,12 @@ def done_today(call):
 
 def request_entries(state, cur, today):
     """The lessons and test-outs the learner asked to do next (`next`), in order, each with
-    its title, kind, date and standing: "open"; "locked", with the titles it needs; or
-    "waiting for its check" (a placed prerequisite is checked first; the plan holds it)."""
+    its title, kind, date and standing: "open"; "locked", with the titles it needs;
+    "waiting for its check" (a placed prerequisite is checked first; the plan holds it); or
+    "not in the plan", with why. A spent request (_request_spent) is left out."""
     out = []
     for request in state.get("requests") or []:
-        if not isinstance(request, dict) or not cur.has(request.get("id")):
+        if not isinstance(request, dict) or not cur.has(request.get("id")) or _request_spent(state, request):
             continue
         cid = request["id"]
         entry = {"id": cid, "title": cur.meta(cid)["title"], "kind": request.get("kind"),
@@ -410,36 +446,60 @@ def request_entries(state, cur, today):
 
 
 def _request_standing(state, cur, request, today):
-    """Where one request stands: {"standing": "open"}; {"standing": "locked", "needs": [...]},
-    naming the subjects a test-out lies outside of or the concepts a lesson waits for; or
-    {"standing": "waiting for its check", "checks": [...]} for a lesson whose placed
-    prerequisites have not been checked by a quiz yet."""
-    cid = request["id"]
-    if request.get("kind") == "testout":
-        outside = session.testout_outside(state, cur, cid, today)
-        if not outside:
-            return {"standing": "open"}
+    """Where one request stands, by session.request_standing: {"standing": "open"};
+    {"standing": "locked", "needs": [...]}, naming the subjects a test-out lies outside of or
+    the concepts a lesson waits for; {"standing": "waiting for its check", "checks": [...]}
+    for a lesson whose placed prerequisites the plan would still check first; or
+    {"standing": "not in the plan", "why": ...} for a request the plan does not serve."""
+    testout = request.get("kind") == "testout"
+    standing, ids = session.request_standing(state, cur, request, today)
+    if standing == "locked" and testout:
         names = {item["domain"]: item["display_name"] for item in cur.domains()}
-        return {"standing": "locked", "needs": [names.get(domain, domain) for domain in outside]}
-    info = session.status(state, cur, cid, today)
-    if info["status"] == "locked":
-        return {"standing": "locked", "needs": [cur.meta(pid)["title"] for pid in info["blocked_by"]]}
-    if info["status"] == "available":
-        checks = unchecked_prerequisites(state, cur, cid)
-        if checks:
-            return {"standing": "waiting for its check", "checks": [cur.meta(pid)["title"] for pid in checks]}
-    return {"standing": "open"}
+        return {"standing": standing, "needs": [names.get(domain, domain) for domain in ids]}
+    if standing == "locked":
+        return {"standing": standing, "needs": [cur.meta(pid)["title"] for pid in ids]}
+    if standing == "waiting for its check":
+        return {"standing": standing, "checks": [cur.meta(pid)["title"] for pid in ids]}
+    if standing == session.NOT_IN_PLAN:
+        return {"standing": standing, "why": REQUEST_NOT_PLANNED["testout" if testout else "lesson"]}
+    return {"standing": standing}
 
 
-def unchecked_prerequisites(state, cur, cid):
-    """Direct prerequisites placed as known that no quiz has checked yet, in course order."""
-    rows = state.get("concepts") or {}
-    found = []
-    for pid in cur.prereqs(cid):
-        row = rows.get(pid) if isinstance(rows.get(pid), dict) else {}
-        if row.get("seeded") and not row.get("attempts"):
-            found.append(pid)
-    return sorted(found, key=cur.position)
+# Why the plan does not serve a request, by its kind (session.request_standing).
+REQUEST_NOT_PLANNED = {
+    "testout": "its lesson has begun, so the plan continues the lesson; quiz new still takes the test-out "
+               "until the concept's first quiz is recorded",
+    "lesson": "it has been quizzed or placed, so the plan brings it back as a review or a check, not as a "
+              "new lesson; lesson start teaches it again and takes the request off the list",
+}
+
+
+def _request_spent(state, request):
+    """A test-out request whose concept has since been quizzed: there is nothing left to
+    test out of. It is not listed, not counted among the REQUESTS_KEPT, and leaves the
+    stored list at the next change to it (a record from before such a request was removed
+    when the quiz was recorded, or a quiz put back from another device)."""
+    return request.get("kind") == "testout" and store.row(state, request.get("id"))["attempts"] > 0
+
+
+def _requests_met(state, cur, reply, unquizzed):
+    """The requests a quiz just recorded has met, each as {"id", "kind"}: a test-out request
+    once its concept has a recorded quiz or its test-out was taken (pass or fail), and a
+    lesson request when the quiz was the concept's first (`unquizzed`: the concepts with a
+    lesson request that had no quiz before it), so that a request to be taught a concept
+    again outlives its reviews."""
+    concept = reply.get("concept") if isinstance(reply.get("concept"), dict) else {}
+    taken = concept.get("id") if reply.get("kind") == "testout" else None
+    met = []
+    for item in state.get("requests") or []:
+        if not isinstance(item, dict) or not cur.has(item.get("id")):
+            continue
+        cid, kind = item["id"], item.get("kind")
+        quizzed = store.row(state, cid)["attempts"] > 0
+        if (quizzed or cid == taken) if kind == "testout" else (quizzed and cid in unquizzed):
+            if {"id": cid, "kind": kind} not in met:
+                met.append({"id": cid, "kind": kind})
+    return met
 
 
 def standing(state, cur, today):
@@ -472,8 +532,13 @@ def standing(state, cur, today):
 def with_upgrade(call, out):
     """`open` records a curriculum change it finds (SPEC-2 6); the files it wrote are reported.
     On a linked folder the reply also carries "sync": the brief of `sync_brief`, with the save
-    of the change when one was recorded."""
-    saved = store.record_curriculum_upgrade(call.home, call.state, call.now)
+    of the change when one was recorded. While a load of the shared record is unfinished
+    (RUN_WHILE_LOAD_UNFINISHED lets `open` run then) it records nothing."""
+    # Not while a load of the shared record is half moved into the folder: nothing is saved
+    # there until `sync next` has finished the move. The change stays waiting, and the next
+    # `open` or saved change after that records it.
+    saved = None if store.load_unfinished(call.home) else store.record_curriculum_upgrade(
+        call.home, call.state, call.now)
     if saved:
         out["curriculum_upgrade"] = {key: saved[key] for key in ("from", "to", "concepts_kept")}
         out["dirty"] = saved["dirty"]
@@ -936,6 +1001,15 @@ def cmd_lesson_done(call):
     return with_sync(call, out)
 
 
+def cmd_lesson_notes(call):
+    """`lesson notes`: replace a finished lesson's saved page with a corrected one. Nothing
+    else changes and nothing is recorded, so the page goes with the next save."""
+    from ettalib import lessons
+    out = lessons.rewrite_notes(call.home, call.state, call.cur, call.concept(call.args.concept), call.now,
+                                read_text(call.args.notes_file))
+    return with_sync(call, out, recorded=False)
+
+
 def cmd_note(call):
     """`note --file`: keep one observation about the learner, or with --preference something
     the learner asked for."""
@@ -948,10 +1022,11 @@ def cmd_next(call):
     """What the learner agreed to do next: `next <concept>` asks for its lesson (`--testout`:
     a test-out on it), `next` alone lists what is asked for, `next --clear` empties the list.
     The plan serves these before course order; one leaves the list when its lesson starts
-    or its test-out is recorded."""
+    or the quiz that meets it is recorded (cmd_quiz_record)."""
     args = call.args
     state, cur, today = call.state, call.cur, call.today
-    requests = [item for item in state.get("requests") or [] if isinstance(item, dict)]
+    requests = [item for item in state.get("requests") or []
+                if isinstance(item, dict) and not _request_spent(state, item)]
     if args.clear:
         if args.concept or args.testout:
             raise usage_error("next --clear takes no concept")
@@ -991,12 +1066,14 @@ def cmd_placement_skip(call):
 def cmd_quiz_new(call):
     """Seal a quiz, then remove the file it came from: that file holds the answer key, and
     some hosts show the learner what a tool wrote. Only a scratch file is removed; one in the
-    learner's folder or the skill's folder is refused before anything is sealed."""
+    learner's folder or the skill's folder is refused before anything is sealed. A quiz that
+    draws a warning is refused, and its file kept, unless --accept-warnings is given."""
     from ettalib import quizflow
     args = call.args
     removable = input_to_remove(call, args.file)
     cid = call.concept(args.concept) if args.concept and args.kind != "placement" else None
-    out = quizflow.new(call.home, call.state, call.cur, cid, args.kind, read_json(args.file), call.now)
+    out = quizflow.new(call.home, call.state, call.cur, cid, args.kind, read_json(args.file), call.now,
+                       accept_warnings=args.accept_warnings)
     out["input_removed"] = False
     if removable:
         try:
@@ -1054,17 +1131,21 @@ def cmd_quiz_save(call):
 
 def cmd_quiz_record(call):
     """`quiz record`: grade and save the submitted quiz. A test-out the learner had asked for
-    (`next --testout`) leaves the list of requests here, in a commit of its own whose files
-    are added to the reply's."""
+    (`next --testout`) leaves the list of requests in the quiz's own save (quizflow). A
+    request the quiz has met another way (see _requests_met) leaves the list here, in a
+    commit of its own whose files are added to the reply's."""
     from ettalib import lessons, quizflow
     args = call.args
     judgments = read_json(args.file) if args.file else None
+    unquizzed = [item.get("id") for item in call.state.get("requests") or []
+                 if isinstance(item, dict) and call.cur.has(item.get("id"))
+                 and store.row(call.state, item["id"])["attempts"] == 0]
     out = quizflow.record(call.home, call.state, call.cur, judgments, args.felt, call.now)
-    concept = out.get("concept") if isinstance(out.get("concept"), dict) else {}
-    if out.get("kind") == "testout" and lessons.drop_request(call.state, concept.get("id"), "testout"):
-        # The test-out the learner asked for has been taken, pass or fail: it leaves the list.
-        saved = store.commit(call.home, call.state, "request_met",
-                             {"id": concept.get("id"), "kind": "testout"}, call.now)
+    for met in _requests_met(call.state, call.cur, out, unquizzed):
+        # A test-out the learner asked for has been taken, pass or fail, or the concept has
+        # its first quiz another way: the request leaves the list.
+        lessons.drop_request(call.state, met["id"], met["kind"])
+        saved = store.commit(call.home, call.state, "request_met", met, call.now)
         out["dirty"] = list(out.get("dirty") or []) + [rel for rel in saved["dirty"]
                                                        if rel not in (out.get("dirty") or [])]
         out["removed"] = list(out.get("removed") or []) + saved["removed"]
@@ -1119,7 +1200,11 @@ def cmd_import(call):
 
 
 def cmd_rebuild(call):
-    """Work the state out again from the history log and compare it with the snapshot."""
+    """Work the state out again from the history log and compare it with the snapshot.
+
+    With --apply the snapshot is replaced by what the log gives, when the log holds everything
+    the snapshot does. A log with a hole in it (doctor's history_holes) is mended instead: the
+    record is kept as it stands and saved to the log as one whole-state event (_mend_history)."""
     current = call.state
     try:
         rebuilt = store.rebuild(call.home)
@@ -1149,6 +1234,14 @@ def cmd_rebuild(call):
         out["note"] = "The history log here holds less than the snapshot, so the snapshot is the copy to trust."
         if ahead:
             out["note"] += " The next saved change records the whole state in the log."
+    holes = _holes_to_mend(call.home, current)
+    if holes:
+        if call.args.apply:
+            return _mend_history(call, out, holes)
+        out["note"] = (out.get("note", "") + " The log skips changes between entries it holds. If no fuller copy "
+                       "of history/ exists to put back, rebuild --apply keeps the record as it stands and writes "
+                       "the whole of it to the log as one entry.").strip()
+    if ahead or missing:
         if call.args.apply and not out["identical"]:
             raise EttaError("E_LOG_INCOMPLETE",
                             "The history log here is missing %d change(s) the snapshot holds, so "
@@ -1162,6 +1255,50 @@ def cmd_rebuild(call):
         out["applied"] = True
         with_sync(call, out)
     return out
+
+
+def _holes_to_mend(home, state):
+    """The holes in this folder's history that `rebuild --apply` mends (store.history_holes),
+    or an empty list: there are none, or the folder's link marks a week of the history as not
+    held, which explains them, and bringing that week in is what fills them."""
+    from ettalib import transfer
+    holes = store.history_holes(home)
+    if holes and transfer.record_check(home, state)["history_not_held"]:
+        return []
+    return holes
+
+
+def _mend_history(call, out, holes):
+    """`rebuild --apply` in a folder whose history has holes: the reply `out` with what was done.
+
+    Nothing can bring the lost entries back, and rebuilding from such a log would lose what
+    they changed. So the record is kept as it stands and saved once more, as a "rebuild" event
+    that holds the whole state: from that entry on the history can rebuild the record again,
+    and doctor finds no hole. "history_mended" says which changes' entries are lost
+    ("lost_changes", and "numbers": each run as [first, last], the first ROWS_SHOWN of them)
+    and, under "say", what that means for the record, in words to relay."""
+    state = call.state
+    lost = sum(last - first + 1 for first, last in holes)
+    say = ("The history has lost its entries for %d change%s, and they cannot be recovered from this folder."
+           % (lost, "" if lost == 1 else "s"))
+    gap = state.get("_log_gap")
+    if gap:
+        say += (" The record was recovered at the hole, so what the %d change(s) after it did is not in the "
+                "record." % gap["unapplied"])
+    elif state.get("_log_missing") or state.get("_recovered_from") == "history":
+        say += (" The record was rebuilt from that history, so what those changes did is not in the record, "
+                "and it may show less than the learner did.")
+    else:
+        say += " The record itself was not affected and holds what they did; only the history's account of them is gone."
+    say += (" The whole record as it stands is now written to the history as one entry, so the history can "
+            "rebuild it from here on.")
+    state["_history_behind"] = True         # the save writes a whole-state event
+    # The event is the one a rebuild that replaces nothing would write: no section of the record changed.
+    saved = store.commit(call.home, state, "rebuild", {"sections": [], "concepts": 0}, call.now)
+    out["dirty"], out["removed"] = saved["dirty"], saved["removed"]
+    out["applied"] = True
+    out["history_mended"] = {"lost_changes": lost, "numbers": holes[:ROWS_SHOWN], "say": say}
+    return with_sync(call, out)
 
 
 # --- the shared learner record (docs/design/SYNC.md) ----------------------------------------
@@ -1180,8 +1317,13 @@ def with_sync(call, out, recorded=True):
     `recorded` True: the command recorded a change, and the field is {"step": the write that
     saves it} (or "later" when nothing needs saving). False: a step toward a recorded change,
     whose files go with the next save, and the field is "later". While an earlier save's outcome
-    is unknown, either is {"then": "sync next --check"}. A folder that is not linked gets no
-    field, and nothing of the sync modules is imported for it."""
+    is unknown, either is {"then": "sync next --check"}; while a sitting set aside is still to
+    be replayed, a recorded change's is {"then": "sync next"}. A folder that is not linked gets
+    no field, and nothing of the sync modules is imported for it.
+
+    Each command's handler decides which of these it is. A new command has to decide too:
+    tests/test_cli_sync.py lists every command with its decision (OFFERED) and fails for a
+    command that is not listed there."""
     if not is_linked(call._home):
         return out
     field = sync_reply(call, recorded)
@@ -1226,7 +1368,7 @@ def cmd_sync_next(call):
     from ettalib import sync
     args = call.args
     return sync.next_step(home=call._home, start=args.start, surface=args.surface, slug=args.slug, root=args.root,
-                          record=args.record, saved=args.saved, cursor=args.cursor, wrote=args.wrote,
+                          record=args.record, saved=args.saved, cursor=args.cursor, wrote=args.wrote, call=args.call,
                           refused=args.refused, lost=args.lost, check=args.check, closing=args.closing,
                           now=call.now, cur=call.cur)
 
@@ -1302,8 +1444,15 @@ def sync_checks(home):
 # --- health checks -------------------------------------------------------------------------
 
 def cmd_doctor(call):
-    """Is the environment able to run Etta, and is this learner's folder healthy?"""
-    from ettalib import quizflow
+    """Is the environment able to run Etta, and is this learner's folder healthy?
+
+    The folder is healthy only when every check ran and found nothing wrong: it can be written
+    to, the state loaded as it was saved, the quiz in progress (if any) can be read, no two
+    events share a number, the history has no hole, every quiz record in the folder can be
+    read, no quiz's files are behind its record, and the safety copies it holds are not all
+    unreadable. What the folder merely does not hold (a working copy) is reported and is not
+    a fault."""
+    from ettalib import quizflow, transfer
     cur = call.cur
     shipped = curriculum_counts(cur)
     shipped["problems"] = cur.validate()
@@ -1318,14 +1467,19 @@ def cmd_doctor(call):
     if not call.has_home:
         return out
     home = call.home
-    report = dict({"path": home}, **store.probe(home))
-    _report_state(call, report)
-    report["history_events"] = _history_events(home)
-    repeated = store.repeated_seqs(home)
+    # Each check runs on its own: one that fails is a finding (checks_failed), and the checks
+    # after it still report.
+    failed = []
+    report = dict({"path": home}, **(_doctor_check(failed, "writable", lambda: store.probe(home)) or {}))
+    state = _report_state(call, report)
+    check = _doctor_check(failed, "record_files", lambda: transfer.record_check(home, state)) or {}
+    _report_history(report, check, state is not None)
+    repeated = _doctor_check(failed, "duplicate_seqs", lambda: store.repeated_seqs(home))
     if repeated:
         # Two commands saved at once: the second may have lost the first one's change.
         report["duplicate_seqs"] = repeated[:ROWS_SHOWN]
-    behind = quizflow.records_behind(home)
+    _report_quiz_records(report, check)
+    behind = _doctor_check(failed, "quiz_files_behind", lambda: quizflow.records_behind(home))
     if behind:
         # A correction or relabel was saved, and the quiz's record file could not be written
         # then: the record file and the learner's report still show the earlier result.
@@ -1334,22 +1488,118 @@ def cmd_doctor(call):
             "note": "Each of these changes is in the learner's record, but the quiz's own record file and "
                     "report could not be written when it was saved. Send the same quiz amend again, on "
                     "its own and exactly as before: it writes the two files and saves nothing twice."}
+    no_copy = _report_safety_copies(report, _doctor_check(failed, "safety_copies",
+                                                          lambda: store.safety_copies(home)))
+    if failed:
+        report["checks_failed"] = failed
     out["home"] = report
+    pending = report.get("pending_quiz")
     out["healthy"] = bool(out["healthy"] and report.get("writable") and report.get("state") == "ok"
-                          and not report.get("duplicate_seqs") and not report.get("quiz_files_behind"))
+                          and not report.get("duplicate_seqs") and not report.get("quiz_files_behind")
+                          and not report.get("history_holes") and not report.get("quiz_records_unreadable")
+                          and not report.get("state_problems")
+                          and not (isinstance(pending, dict) and pending.get("damaged")) and not no_copy
+                          and not failed)
     return out
+
+
+def _report_safety_copies(report, copies):
+    """Add to doctor's `report` what store.safety_copies found (`copies`, None when that check
+    failed): "safety_copies", the previous snapshot and the daily backups as they read now.
+    Returns True when the folder holds such copies and none of them can be read, which makes
+    it unhealthy and adds a "note". A folder that holds none (a new one, a working copy) is
+    reported and is not a fault."""
+    if not copies:
+        return False
+    report["safety_copies"] = copies
+    held = copies["backups"] or copies["previous_snapshot"] != "missing"
+    if not held or copies["usable"]:
+        return False
+    copies["note"] = ("None of the safety copies in this folder (state.json.bak, backups/) can be read, so "
+                      "the history is the only fallback if state.json is damaged. The learner's record "
+                      "itself is not affected. The next saved change writes state.json.bak again; if a "
+                      "save then warns that a safety copy could not be written, check the folder, and "
+                      "offer an export to keep somewhere else.")
+    return True
+
+
+def _doctor_check(failed, name, check):
+    """What one of doctor's checks returns. A check that fails, with an error of any kind, is
+    added to `failed` as {"check": name, "error"} and gives None: doctor is the command run
+    when something is wrong, so it reports what it could not check and carries on."""
+    try:
+        return check()
+    except Exception as exc:   # any failure is a finding, not the end of the report
+        failed.append({"check": name, "error": _error_words(exc)})
+        return None
+
+
+def _error_words(exc):
+    """An error in one line: an engine error's code and message, or the kind of error and what it said."""
+    if isinstance(exc, EttaError):
+        return "%s: %s" % (exc.code, exc.message)
+    return "%s: %s" % (type(exc).__name__, exc)
+
+
+def _report_history(report, check, state_known):
+    """Add to doctor's `report` what transfer.record_check (`check`) found of the history:
+    "history_events", the lines that read as events, and, each only when there is something
+    to say, "history_unreadable_lines", "history_missing" and "history_holes". Only holes make
+    the folder unhealthy: an unreadable line is what a save that was cut off leaves behind,
+    and a history that starts late or stops early is what a working copy holds. A week of
+    history that the folder's link marks as not held explains a hole, so none is reported.
+    `state_known` False (no state could be loaded): what is missing cannot be counted."""
+    history = check.get("history")
+    if not history:
+        return
+    report["history_events"] = history["events"]
+    if history["unreadable_lines"]:
+        report["history_unreadable_lines"] = history["unreadable_lines"]
+    if history["missing"] and state_known:
+        report["history_missing"] = history["missing"]
+    if history["holes"] and not check.get("history_not_held"):
+        report["history_holes"] = {
+            "count": history["holes"],
+            "note": "The history log skips this many changes between entries it does hold: a line was lost "
+                    "or damaged. The learner's record itself (state.json) is not affected; the history is "
+                    "its last fallback. If a fuller copy of history/ exists (another device, a cloud "
+                    "drive's copy, an earlier complete export), put the missing day file back and run "
+                    "doctor again. Otherwise run rebuild --apply: it keeps the record as it stands, writes "
+                    "the whole of it to the history as one entry so that the history is whole from there "
+                    "on, and names the changes whose entries are lost. Nothing more is lost."}
+
+
+def _report_quiz_records(report, check):
+    """Add to doctor's `report` what transfer.record_check (`check`) found of the quiz records:
+    "quiz_records_missing", a count for information (a working copy holds only the records it
+    needs), and "quiz_records_unreadable", which makes the folder unhealthy."""
+    if check.get("quiz_records_missing"):
+        report["quiz_records_missing"] = len(check["quiz_records_missing"])
+    unreadable = check.get("quiz_records_unreadable")
+    if unreadable:
+        report["quiz_records_unreadable"] = {
+            "count": len(unreadable), "quizzes": unreadable[:ROWS_SHOWN],
+            "note": "Each of these quiz records is in the folder but cannot be read (a file cut short or "
+                    "damaged), so quiz review and quiz amend cannot use it, and an export is not complete. "
+                    "The learner's progress and schedule are not affected. To repair one, put its copy "
+                    "from an earlier complete export (unzip the export and copy that one file) or from "
+                    "another device in its place, then run doctor again."}
 
 
 def _report_state(call, report):
     """Add to doctor's `report` what the learner's saved state says of itself: "state" ("ok",
-    or how it was recovered), its seq and curriculum, a pending curriculum upgrade, concepts
-    this curriculum does not know, and the quiz in progress.
+    or how it was recovered), its seq and curriculum, the fields that hold the wrong kind of
+    value ("state_problems", which makes the folder unhealthy; nothing is repaired), a pending
+    curriculum upgrade, concepts this curriculum does not know, and the quiz in progress.
 
     A state that cannot be loaded, or a quiz in progress that cannot be read, puts the error's
-    code and message under "state"; what was added before the error stays in the report.
+    code and message under "state"; so does an error nobody expected, as E_INTERNAL. What was
+    added before the error stays in the report. Returns the state, or None when it could not
+    be loaded.
     """
     from ettalib import quizflow
     cur, home = call.cur, call.home
+    state = None
     try:
         state = call.state
         recovered = state.get("_recovered_from")
@@ -1362,6 +1612,13 @@ def _report_state(call, report):
                                "could not be applied" % (gap["unapplied"], gap["after_seq"]))
         report["seq"] = state["seq"]
         report["curriculum"] = state.get("curriculum")
+        wrong = store.wrong_kinds(state)
+        if wrong:
+            report["state_problems"] = {
+                "count": len(wrong), "fields": wrong[:ROWS_SHOWN],
+                "note": "Each of these fields holds the wrong kind of value. Nothing was changed. A setting is "
+                        "put right by setting it again; for anything else, tell the learner and do not edit "
+                        "the file."}
         if state.get("_curriculum_changed"):
             report["curriculum_upgrade"] = "pending: the next saved change (or open) records it"
         unknown = sorted(cid for cid in (state.get("concepts") or {}) if not cur.has(cid))
@@ -1372,19 +1629,10 @@ def _report_state(call, report):
         pending.pop("questions", None)
         report["pending_quiz"] = pending
     except EttaError as exc:
-        report["state"] = "%s: %s" % (exc.code, exc.message)
-
-
-def _history_events(home):
-    """How many events the history log holds: the lines that are not blank in every .jsonl
-    file under the home's history folder."""
-    lines = 0
-    for folder, _, names in os.walk(os.path.join(home, store.HISTORY_DIR)):
-        for name in names:
-            if name.endswith(".jsonl"):
-                with open(os.path.join(folder, name), "rb") as handle:
-                    lines += sum(1 for line in handle if line.strip())
-    return lines
+        report["state"] = _error_words(exc)
+    except Exception as exc:   # doctor reports a fault it meets; it does not stop at it
+        report["state"] = "E_INTERNAL: " + _error_words(exc)
+    return state
 
 
 def can_import(name):
@@ -1401,7 +1649,7 @@ def cmd_selfcheck(call):
     from ettalib import mastery, mathq, plotexpr, sm2
     checks = [
         ("curriculum data is valid", lambda: call.cur.validate() == []),
-        ("answers: 1/2 equals 0.5", lambda: mathq.equivalent("1/2", "0.5")),
+        ("answers: 1/2 equals 0.5", lambda: mathq.compare("1/2", ["0.5"]) == "correct"),
         ("answers: an unreadable answer is uncertain", lambda: mathq.compare("2x+1", ["3"]) == "uncertain"),
         ("mastery: ten right answers, two of them transfer, is 1.0",
          lambda: mastery.composite([1] * 8 + [3, 3]) == 1.0),
@@ -1493,7 +1741,7 @@ def build_parser():
     sub.add_argument("text", nargs="+")
     sub.add_argument("--domain")
 
-    lesson = group("lesson", "lesson start | lesson done")
+    lesson = group("lesson", "lesson start | lesson done | lesson notes")
     sub = add(lesson, "start", cmd_lesson_start, "a lesson has begun")
     sub.add_argument("concept", nargs="+")
     sub = add(lesson, "done", cmd_lesson_done, "a lesson has finished")
@@ -1501,6 +1749,9 @@ def build_parser():
     sub.add_argument("--rungs", type=int, default=0)
     sub.add_argument("--worked")
     sub.add_argument("--notes-file")
+    sub = add(lesson, "notes", cmd_lesson_notes, "correct a finished lesson's saved page")
+    sub.add_argument("concept", nargs="+")
+    sub.add_argument("--notes-file", required=True)
     sub = add(commands, "note", cmd_note, "keep one observation about the learner")
     sub.add_argument("--file", required=True)
     sub.add_argument("--preference", action="store_true",
@@ -1523,6 +1774,7 @@ def build_parser():
     sub.add_argument("concept", nargs="*")
     sub.add_argument("--kind", required=True, choices=sorted(C.QUIZ_KINDS))
     sub.add_argument("--file", required=True)
+    sub.add_argument("--accept-warnings", action="store_true")
     add(quiz, "status", cmd_quiz_status, "the quiz in progress")
     sub = add(quiz, "save", cmd_quiz_save, "keep the answers given so far")
     sub.add_argument("--file", required=True)
@@ -1583,6 +1835,7 @@ def build_parser():
     sub.add_argument("--saved", help="the file a read saved, or none")
     sub.add_argument("--cursor", help="with --saved: the next page's cursor the read gave")
     sub.add_argument("--wrote", help="the version the write's reply gave for the head")
+    sub.add_argument("--call", help="with --wrote: the call the write step named")
     sub.add_argument("--refused", help="the first line of the store's error")
     sub.add_argument("--lost", action="store_true", help="the write's reply never came")
     sub.add_argument("--check", action="store_true", help="settle a save whose outcome is not known")
@@ -1640,11 +1893,12 @@ def dash_values(argv, parser):
 
 
 # A load of the shared record that stopped while its files were being moved into the folder
-# leaves this marker (the sync modules' own names again, see SYNC_LINK_FILE). Only these
-# commands may run before the move is finished: `sync` finishes it, `open` finds the folder
-# and begins every sitting, and doctor and selfcheck are the health checks.
-SYNC_APPLY_FILE = "apply.json"
-SYNC_LOAD_UNFINISHED = "E_SYNC_LOAD_UNFINISHED"
+# leaves this marker (the sync modules' own names again, see SYNC_LINK_FILE; store keeps them,
+# since every save asks the same question). Only these commands may run before the move is
+# finished: `sync` finishes it, `open` finds the folder and begins every sitting, and doctor
+# and selfcheck are the health checks. None of them saves anything to the record meanwhile.
+SYNC_APPLY_FILE = store.SYNC_APPLY_FILE
+SYNC_LOAD_UNFINISHED = store.SYNC_LOAD_UNFINISHED
 RUN_WHILE_LOAD_UNFINISHED = ("sync", "open", "doctor", "selfcheck")
 
 
@@ -1653,19 +1907,75 @@ def refuse_while_load_unfinished(call):
     .etta-sync/apply.json exists: the folder then holds some files of the record being loaded
     and some of what it had before. What a command recorded there would be written over when
     `sync next` finishes the move, with nothing said, and what it read would be a mix of the
-    two. This looks only for the file, so no sync module is imported for any folder."""
+    two. This looks only for the file (store.refuse_while_load_unfinished), so no sync module
+    is imported for any folder."""
     if not call.has_home or call.args.command in RUN_WHILE_LOAD_UNFINISHED:
         return
-    if os.path.lexists(os.path.join(call._home, store.SYNC_DIR, SYNC_APPLY_FILE)):
-        raise EttaError(SYNC_LOAD_UNFINISHED,
-                        "The shared record was being moved into this folder when a sync command was interrupted, "
-                        "so the folder holds part of that record and part of what it had before.",
-                        "Run `sync next` first: it finishes the move, and needs no call to the store for that. "
-                        "Then run this command again. Nothing was changed.")
+    store.refuse_while_load_unfinished(call._home)
+
+
+# The commands that write in the learner's folder. `run` holds the folder's lock for the whole
+# of each (store.writer): from before the record is read to the command's last write, so two of
+# them never overlap and one that is refused (E_BUSY) has read and written nothing. Some write
+# only when asked to (import and rebuild without --apply, next with no concept); they hold the
+# lock all the same. Two commands that write are not listed: `init` makes its folder, and `open`
+# finds its folder and saves at most a curriculum upgrade, under the lock of that one save.
+# Every other command only reads, and takes no lock. tests/test_audit_store.py lists every
+# command with its kind.
+WRITERS = (
+    cmd_lesson_start, cmd_lesson_done, cmd_lesson_notes, cmd_note, cmd_next, cmd_placement_skip,
+    cmd_quiz_plan, cmd_quiz_new, cmd_quiz_save, cmd_quiz_submit, cmd_quiz_record, cmd_quiz_discard, cmd_quiz_amend,
+    cmd_chart, cmd_dashboard, cmd_project_brief, cmd_project_record,
+    cmd_set, cmd_export, cmd_import, cmd_rebuild,
+    cmd_sync_next, cmd_sync_page, cmd_sync_link, cmd_sync_unlink, cmd_sync_sitting_file, cmd_sync_adopt,
+    cmd_sync_verify,
+)
+
+
+def folder_to_lock(call):
+    """The folder whose lock `run` holds for the whole of this command, or None: the command
+    only reads (it is not one of WRITERS), or it was given no folder.
+
+    A `sync` command holds the lock only in a folder that holds .etta-sync/ (it is linked, or a
+    record is being loaded into it) and, for `sync link`, in one that holds a record to link: a
+    folder that is not linked is never touched by the sync commands, by a lock file either.
+    `sync link` takes its --home exactly as given (cmd_sync_link)."""
+    handler = call.args.handler
+    if handler not in WRITERS or not call.has_home:
+        return None
+    if call.args.command != "sync":
+        return call._home
+    home = os.path.abspath(call.args.home) if handler is cmd_sync_link else call._home
+    if os.path.lexists(os.path.join(home, store.SYNC_DIR)) or (handler is cmd_sync_link and store.is_home(home)):
+        return home
+    return None
+
+
+def refuse_older_record(call):
+    """E_OLDER_SCHEMA for every command but the two health checks when the folder's record is in
+    a data format older than this version reads (store.refuse_older_schema). Such a record is
+    refused whole: no command reads a file of it or writes into its folder, whether or not the
+    command loads the state. `doctor` still answers, and says why the state does not load."""
+    if call.has_home and call.args.command not in ("doctor", "selfcheck"):
+        store.refuse_older_schema(call._home)
+
+
+# What an unexpected error (a bug) tells the tutor to do: when the command had saved nothing,
+# and when the fault came after its save.
+BUG_FIX = ("This is a bug in the skill's scripts. Run doctor and tell the learner; do not invent what the engine "
+           "would have said.")
+BUG_AFTER_SAVE_FIX = ("This is a bug in the skill's scripts, and it came after the change was saved: the learner's "
+                      "record holds it (\"saved\": true). Do not send the command again. Read back what was saved "
+                      "with status, or with quiz review <quiz id> for a quiz, and tell the learner what was "
+                      "recorded. Then run doctor; do not invent what the engine would have said.")
 
 
 def run(argv):
-    """Run one command. Returns (exit code, the object to print)."""
+    """Run one command. Returns (exit code, the object to print).
+
+    An error that comes after the command saved a change says so: its object carries
+    "saved": true and "saved_seq" (with_saved), whether it is a refusal or a bug."""
+    call = None
     try:
         parser = build_parser()
         args = parser.parse_args(dash_values([str(item) for item in argv], parser))
@@ -1678,14 +1988,41 @@ def run(argv):
             if year is None or not NOW_YEARS[0] <= year <= NOW_YEARS[1]:   # date arithmetic needs room
                 raise usage_error("--now must be an ISO date-time such as 2026-12-20T15:00:00Z")
         call = Call(args)
-        refuse_while_load_unfinished(call)
-        return 0, finish(call, dict({"ok": True}, **args.handler(call)))
+        # A record in an older data format is refused before anything is written in its folder,
+        # the lock file included.
+        refuse_older_record(call)
+        # A command that writes holds the folder's lock from here to its end: its state is
+        # loaded with the lock held (call.state loads on first use, inside the handler).
+        with store.writer(folder_to_lock(call)):
+            refuse_while_load_unfinished(call)
+            return 0, finish(call, dict({"ok": True}, **args.handler(call)))
     except EttaError as exc:
-        return 2, exc.to_dict()
+        return 2, with_saved(call, exc.to_dict())
     except Exception as exc:   # a bug: still one JSON object, so the tutor can report it
-        return 1, dict({"ok": False}, **internal_error(exc, "This is a bug in the skill's scripts. Run doctor and "
-                                                            "tell the learner; do not invent what the engine would "
-                                                            "have said."))
+        fix = BUG_FIX if saved_seq(call) is None else BUG_AFTER_SAVE_FIX
+        return 1, with_saved(call, dict({"ok": False}, **internal_error(exc, fix)))
+
+
+def saved_seq(call):
+    """The seq of the change this command had already saved to the learner's record when it
+    failed, or None when it had saved nothing. A save marks the state it wrote (store's
+    working key "_saved_seq"), and a command's state is loaded new for each call, so the mark
+    is this command's own. `call` is None when the failure came before there was one."""
+    state = call._state if call is not None else None
+    seq = state.get("_saved_seq") if isinstance(state, dict) else None
+    return seq if type(seq) is int else None
+
+
+def with_saved(call, error):
+    """An error object, with "saved": true and "saved_seq" added when the command had saved a
+    change before it failed: the record holds that change, whatever the error says went wrong
+    afterward. A refusal keeps its own advice, which may be to send the command again (a
+    correction whose files could not be written); only a bug's advice differs (BUG_AFTER_SAVE_FIX)."""
+    seq = saved_seq(call)
+    if seq is not None:
+        error["saved"] = True
+        error["saved_seq"] = seq
+    return error
 
 
 def internal_error(exc, fix):

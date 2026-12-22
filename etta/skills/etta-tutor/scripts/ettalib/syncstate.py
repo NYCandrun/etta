@@ -155,9 +155,10 @@ _WHAT = {
     syncids.PLAN_FILE: "the plan of the last save",
 }
 _FIX = {
-    syncids.LINK_FILE: "Link this folder again with `sync link`, giving the record's link and record id (`sync "
-                       "status` on another device shows both), or run `sync unlink` to use this folder on its "
-                       "own. The learner's own files were not changed.",
+    syncids.LINK_FILE: "Run `sync unlink` first: it keeps any work this device had set aside, clears the damaged "
+                       "link, and leaves this folder to be used on its own. To share it again, then run `sync link` "
+                       "with the record's link and record id (`sync status` on another device shows both). The "
+                       "learner's own files were not changed.",
     syncids.BASE_FILE: "Run `sync next --start`: it reads the shared record again and compares it with this "
                        "folder. The learner's own files were not changed.",
     syncids.INDEX_FILE: "Run `sync next`: the next save compares every file afresh. The learner's own files were "
@@ -884,6 +885,9 @@ def scan(home, base=_UNSET, index=_UNSET):
                   those whose stream matches the base head's part;
       "not_held": keys base.json marks as not held; never in "changed" or "gone", so a save
                   leaves their entries untouched (section 6.5);
+      "held_back": the keys not held whose files here differ from this folder's last load or
+                  save: work no save carries, which `sync status` reports. Told only with a
+                  trusted index;
       "left_out": files kept on this device only (partkeys.carried_files' "left_out");
       "name_left": [{"path", "reason"}]: files and folders left on this device because their
                   name cannot be carried (a backslash, or not valid UTF-8 text), which
@@ -915,10 +919,11 @@ def scan(home, base=_UNSET, index=_UNSET):
     else:
         changed = set(partkeys.part_key(path) for name in status for path in status[name])
         changed |= set(parts) - head_parts
+    held_back = sorted(key for key in changed if key in parts and key in not_held) if baseline is not None else []
     changed = sorted(key for key in changed if key in parts and key not in not_held)
     gone = sorted(key for key in head_parts if key not in parts and key not in not_held)
     return {"parts": parts, "changed": changed, "gone": gone, "files": status, "trusted": trusted,
-            "why_not": why_not, "not_held": sorted(not_held), "left_out": walk["left_out"],
+            "why_not": why_not, "not_held": sorted(not_held), "held_back": held_back, "left_out": walk["left_out"],
             "name_left": [item for item in walk["not_carried"]
                           if item["reason"] == partkeys.REASON_NAME_NOT_CARRIED],
             "unsaved": bool(changed or gone), "hashed": seen.hashed, "hashed_bytes": seen.hashed_bytes}
@@ -1271,8 +1276,8 @@ def _check_not_a_link(home, path):
 def _removal_failed(exc):
     """The error for a file of the sync state that could not be removed."""
     return EttaError("E_WRITE_FAILED", "Could not remove a file of this folder's sync state: %s" % exc,
-                     "Check the folder is still connected and writable, then run `sync next` again. The "
-                     "learner's own files were not changed.")
+                     "Check the folder is still connected and writable, then run `sync next` again. None of "
+                     "the learner's work was lost.")
 
 
 def _escapes(home):
@@ -1306,6 +1311,10 @@ def check_head(head_data, rec, created_at, path=None):
     - a head of another record, or of another learner, raises E_SYNC_WRONG_RECORD;
     - a head in a format this engine does not read raises E_SYNC_NEWER_FORMAT, unless it
       plainly names another record or learner, which is said first: updating would not help;
+    - a head of this record whose learner data was last saved in a data format older than
+      this engine reads raises E_OLDER_SCHEMA (syncpack.older_record). The head names that
+      format itself, so a load or a join stops here, with the head, before any part of the
+      record is read into the folder;
     - any other fault raises E_SYNC_DAMAGED (syncpack.Damaged).
     `path`, when given, is where the head was read from; it must be this record's head."""
     if not syncids.is_record_id(rec):
@@ -1326,7 +1335,11 @@ def check_head(head_data, rec, created_at, path=None):
             if isinstance(named, str) and named != created_at:
                 raise syncpack.wrong_record("the record's learner started on %s, and this folder's learner on %s"
                                             % (named, created_at))
-    return syncpack.read_head(head_data, rec=rec, created_at=created_at)
+    head = syncpack.read_head(head_data, rec=rec, created_at=created_at)
+    older = syncpack.older_data(head)
+    if older is not None:
+        raise syncpack.older_record(older)
+    return head
 
 
 def check_before_load(home, head_data, path=None):

@@ -8,12 +8,28 @@ values; a test checks the two agree).
 # The middle number is the number of the published revision: it goes up by one each time a
 # new build is published, so two builds that behave differently never carry the same version.
 # The plugin's manifest (.claude-plugin/plugin.json) must say the same; tools/package.py
-# refuses to build when the two differ. A record names the version of the engine that created
-# it, for a person to read: nothing compares it (SCHEMA_VERSION decides what can be opened).
+# refuses to build when the two differ. A record's state names the version of the engine that
+# created it, and each event in its history the version that wrote that event ("engine"), for
+# a person to read: nothing compares either (SCHEMA_VERSION decides what can be opened).
 SKILL_VERSION = "1.14.0"
-SCHEMA_VERSION = 1
+# The number of the data format this engine writes: what the state, the history and the quiz
+# records hold and how it is read. It goes up by one whenever an engine that does not know a
+# change would read a record wrongly or lose something by saving it (a field that changes its
+# meaning or its type, a field every record must now have, a file that moves). A field an
+# earlier engine can ignore and keeps when it saves needs no new number. Raising it takes
+# a step in store.UPGRADES from the number before, or SCHEMA_OLDEST_READ raised with it:
+# `load` fails without one, and tests/test_store.py fails first.
+SCHEMA_VERSION = 2
+# The oldest data format this engine still opens, by running the steps of store.UPGRADES. A
+# record of an older format is refused whole (E_OLDER_SCHEMA): never read in part, converted
+# or repaired. Format 1 is what every version before 1.15 wrote.
+SCHEMA_OLDEST_READ = 2
 CURRICULUM_ID = "etta-unified"
-CURRICULUM_VERSION = 4
+# Goes up by one in every release whose course differs from the one last published (a
+# concept reworded, a prerequisite added, a concept or project added), and only then. A
+# record remembers the number it was last saved with; `open` on another number writes one
+# "curriculum_upgrade" line into its history. The data's index.json says the same number.
+CURRICULUM_VERSION = 5
 
 # --- mastery -------------------------------------------------------------------
 WINDOW = 20                 # answers kept per concept
@@ -54,6 +70,8 @@ EXPERT_MIN_INTERVAL_DAYS = 30   # ... is pushed out at least this far
 RETRIES_OFFERED_PER_DAY = 1 # short retries the plan offers per concept per local day; an offer, not
                             # a limit: a learner who wants to keep going may always quiz again
 TESTOUTS_PER_DAY = 1        # test-outs per concept per local day
+TESTOUT_WAIT_DAYS = (1, 3, 7)   # days before a test-out on a concept opens again after its first, its
+                                # second, and every later test-out that was not passed
 
 # --- grading -----------------------------------------------------------------
 FREE_RESPONSE_PASS = 0.7
@@ -103,6 +121,7 @@ NEW_PER_SESSION_DEFAULT = 3
 NEW_PER_SESSION_RANGE = (1, 10)
 DAYS_PER_WEEK_DEFAULT = 4
 DAYS_PER_WEEK_RANGE = (1, 7)
+UTC_OFFSET_RANGE = (-720, 840)      # settings.utc_offset_minutes, minutes east of UTC: UTC-12 to UTC+14
 # honest chat-time costs
 REVIEW_MINUTES = 6
 REFRESH_MINUTES = 10        # a review whose last quiz was not a pass: re-teach briefly first
@@ -136,7 +155,10 @@ SEED_REVIEW_DAYS = 60
 STRUGGLE_MIN_ANSWERS = 6    # answers in the window before a struggle flag can show
 STRUGGLE_MAX_MASTERY = 0.3
 DETOUR_MAX = 3              # prerequisites a struggle flag suggests revisiting first
+PLATEAU_MIN_QUIZZES = 6     # quizzes on a concept never completed before the flag reports a plateau
+PLATEAU_MIN_ANSWERS = 10    # answers in the window before a plateau can show
 RECURRING_MISTAKE_MIN = 2   # a mistake pattern seen this often in a concept's record is "recurring"
+MISTAKE_SETTLED_AFTER = 2   # passed quizzes on a concept after a mistake was last seen that settle it
 
 # --- learner memory kept in state --------------------------------------------
 MISTAKES_KEPT = 5
@@ -241,4 +263,5 @@ SYNC_SAVE_ATTEMPTS = 3              # a save planned or resumed this many times 
 ASIDE_CLOCK_ALLOWANCE_SECONDS = 600     # files changed up to this many seconds before the common point are set aside
                                         # too, in case the two devices' clocks disagree a little
 WHOLE_EXPORT_OFFER_DAYS = 30        # `sync status` offers a download of the whole record once this many days have
-                                    # passed since the last complete export
+                                    # passed since the last complete export in the folder; where the folder holds
+                                    # none, once in each period of this many days since the record began

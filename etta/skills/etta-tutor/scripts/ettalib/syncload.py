@@ -456,7 +456,9 @@ def take(home, saved, cursor=None, now=None):
 
     Raises E_SYNC_KEPT_CHANGING after LOAD_ROUNDS rounds with the head still moving,
     E_SYNC_WRONG_RECORD or E_SYNC_NEWER_FORMAT for a head that is not this record's or that this
-    engine cannot read, and E_SYNC_DAMAGED for a head that keeps failing its check. Each clears
+    engine cannot read, E_OLDER_SCHEMA for a record last saved in a data format older than this
+    engine reads, and E_SYNC_DAMAGED for a head that keeps failing its check, or for a
+    whole load whose core failed with no sound copy and no history to rebuild it from. Each clears
     .etta-sync/incoming/; nothing in the learner's own files is written by any of them."""
     load = _read_load(home)
     if load is None or load.get("phase") == PHASE_DONE:
@@ -492,7 +494,8 @@ def take(home, saved, cursor=None, now=None):
         else:
             out = _evaluate(home, load, now)
     except EttaError as exc:
-        if exc.code in (syncpack.WRONG_RECORD, syncpack.NEWER_FORMAT, syncpack.DAMAGED, KEPT_CHANGING):
+        if exc.code in (syncpack.WRONG_RECORD, syncpack.NEWER_FORMAT, syncpack.OLDER_DATA, syncpack.DAMAGED,
+                        KEPT_CHANGING):
             # Nothing of this load can be used: start afresh after doing what the error says.
             syncstate.clear_incoming(home)
         raise
@@ -925,6 +928,8 @@ def _finish(home, load, head, version, now):
     if partkeys.CORE in failed:
         core, core_date = _fall_back(home, load, head, base, found, records)
         del failed[partkeys.CORE]
+        if core == CORE_REBUILT and load["mode"] == MODE_WHOLE:
+            _check_history_rebuilds(home)
     backups = []
     if load["mode"] == MODE_WHOLE:
         for entry in head.get("keep", []):
@@ -1045,13 +1050,42 @@ def _fall_back(home, load, head, base, found, records):
     return CORE_REBUILT, None
 
 
+def _check_history_rebuilds(home):
+    """A whole load whose core is to be rebuilt from the history: make sure the history that
+    was loaded can do it, by opening the staged copy as the engine will (nothing is written).
+
+    When it cannot (no history part passed, or the oldest is missing), applying the load would
+    leave a folder that no command can open, with the store's advice for a folder, which fits
+    no chat. The load stops instead with E_SYNC_DAMAGED and names what does repair it: the
+    check of the shared record on a computer whose folder holds the record (take then clears
+    incoming/). A history with a later week missing still rebuilds, and loads as before. Any
+    other refusal of the staged copy is left for the command that opens the record to make."""
+    try:
+        store.load(record_dir(home))
+    except EttaError as exc:
+        if exc.code != "E_STATE_UNRECOVERABLE":
+            return
+        raise EttaError(syncpack.DAMAGED,
+                        "The learner's plan and progress cannot be opened from the shared record: that part of it "
+                        "didn't pass its check, no earlier copy of it did either, and the history in the shared "
+                        "record cannot rebuild it.",
+                        "Nothing was changed in this folder. Tell the learner. If they also keep Etta in a folder "
+                        "on a computer, that folder still holds everything: open Etta there and run `sync verify`, "
+                        "which repairs the shared record from the folder's own copy (opening Etta there is not "
+                        "enough), then load the record here again with `sync next --start`. Otherwise bring "
+                        "back their newest export of the record (`init` a new folder and `import` it).")
+
+
 def _marker_bytes(head):
     """An etta.json for a record whose every core failed its check, from what the head says: the
     engine's load then rebuilds the state from the history."""
     skill = head.get("skill") or {}
     curriculum = {"id": skill.get("curriculum_id") or C.CURRICULUM_ID,
                   "version": _whole(skill.get("curriculum")) or C.CURRICULUM_VERSION}
-    marker = {"app": "Etta", "kind": "learner-home", "schema_version": C.SCHEMA_VERSION, "curriculum": curriculum,
+    # The data format is the one the head says the record was last saved in: the marker follows
+    # the state, which the history then rebuilds.
+    marker = {"app": "Etta", "kind": "learner-home",
+              "schema_version": _whole(skill.get("schema")) or C.SCHEMA_VERSION, "curriculum": curriculum,
               "created_at": head["learner"]["created_at"]}
     return (json.dumps(marker, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -1255,12 +1289,29 @@ def summary(home, checked_load=None):
         out["strays"] = {"found": len(found["strays"]),
                          "adoptable": len(syncpack.adoptable_strays(found["strays"], found["head_version"]))}
     out["replace_ready"] = _replace_problem(checked_load, actions) is None
-    out["say"] = _say(checked_load)
+    out["say"] = _say(checked_load, home)
     return out
 
 
-def _say(checked_load):
-    """Words for the learner about what did not pass its check (section 6.5), or None."""
+# A damaged part stays damaged in the shared record until a folder that holds it intact repairs
+# it (`sync verify`), and no device is told what another one found. So the device that finds
+# the damage says where the repair can be made.
+SAY_REPAIR_ON_A_COMPUTER = ("If you also keep Etta in a folder on a computer, open Etta there and ask it to check "
+                            "your shared record: it can repair this from that folder's own copy.")
+SAY_REPAIR_ON_ANOTHER = ("If you keep Etta in a folder on another computer, open Etta there and ask it to check "
+                         "your shared record: it can repair this from that folder's own copy.")
+
+
+def say_of(home, checked_load):
+    """The words `apply` gives for this checked load, or None: for a caller that finds the
+    folder has already taken it, after the call that applied it stopped before saying them."""
+    return _say(checked_load, home)
+
+
+def _say(checked_load, home=None):
+    """Words for the learner about what did not pass its check (section 6.5), or None. With
+    `home`, a chat's working copy and a folder taking its first load are also told where a
+    part that failed can be repaired: neither held the part before, so neither can repair it."""
     sentences = []
     core = checked_load.get("core")
     if core == CORE_KEPT:
@@ -1273,6 +1324,10 @@ def _say(checked_load):
     elif core == CORE_REBUILT:
         sentences.append("The part of your saved record holding your plan and progress didn't pass its check, and "
                          "no earlier copy of it did either, so I rebuilt your plan and progress from your history.")
+    if core in (CORE_KEPT, CORE_REBUILT) and home is not None and _open_quiz_missing(home):
+        # The quiz in progress travels in the part that failed, and the history cannot give it back.
+        sentences.append("Your history shows a quiz that was still in progress, and this copy does not have it: "
+                         "the device it was started on may still hold it, so open Etta there to carry on with it.")
     failed = sorted(checked_load.get("failed") or {})
     if len(failed) == 1:
         sentences.append("One part of your saved record didn't pass its check: %s." % syncpack.describe_key(failed[0]))
@@ -1282,11 +1337,15 @@ def _say(checked_load):
     if not sentences:
         return None
     sentences.append("Everything else is loaded.")
+    if failed and home is not None and (not checked_load.get("linked")
+                                        or syncstate.working_copy_name(home) is not None):
+        sentences.append(SAY_REPAIR_ON_A_COMPUTER)
     return " ".join(sentences)
 
 
 # --- applying -----------------------------------------------------------------------------------------------
 
+@store.as_writer
 def apply(home, replace=False, keep=(), link=None, now=None):
     """Move the checked load into the folder. Returns {"applied": True, "status": "applied",
     "written", "removed", "backups", "keys", "not_held", "core", "say"}, or {"applied": False,
@@ -1369,6 +1428,8 @@ def _moves(home, checked_load, actions, found, replace, keep):
 
     This is the plan of an apply and _perform is its making: nothing is changed here (the one
     look at the disk is whether a backup's name is already taken)."""
+    if not replace:
+        keep = keep | _quiz_to_keep(home, checked_load)
     files = _file_moves(checked_load, actions, found, replace, keep)
     backups = _backups_to_bring(home, checked_load)
     index, from_disk = _index_after(checked_load, actions, files, replace)
@@ -1380,6 +1441,66 @@ def _moves(home, checked_load, actions, found, replace, keep):
                   "gone": sorted(set(files.gone)), "whole_index": checked_load["mode"] == MODE_WHOLE,
                   "not_held": not_held, "replace": bool(replace), "keep": sorted(keep), "actions": actions})
     return moves
+
+
+# The events that end a quiz in progress. An import replaces the whole record, the quiz in
+# progress with it (the learner was asked: would_discard_quiz), so it counts as an end.
+_QUIZ_ENDS = ("quiz_record", "testout_failed", "quiz_discard", "quiz_expired", "import")
+
+
+def _quiz_left_open(home):
+    """The id of the quiz that the history shows in progress, as the history will stand once
+    this load is in the folder (the loaded copy of a day's file in place of the folder's): the
+    last quiz started, when no event after it ends it. None when there is none, or when the
+    start names no quiz."""
+    files = {}
+    for folder in (home, record_dir(home)):
+        for path in store.history_paths(folder):
+            files[os.path.relpath(path, folder)] = path
+    events = []
+    for rel in sorted(files):
+        events.extend(store.events_in(files[rel]))
+    open_id = None
+    for event in sorted(events, key=lambda event: event["seq"]):
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        if event.get("type") == "quiz_new":
+            open_id = payload.get("quiz_id")
+        elif event.get("type") in _QUIZ_ENDS:
+            open_id = None
+    return open_id if isinstance(open_id, str) else None
+
+
+def _quiz_to_keep(home, checked_load):
+    """The paths a merge must not remove for the sake of the folder's quiz in progress: its file
+    (store.PENDING_FILE), when the loaded record holds no quiz in progress of its own and the
+    history, as this load leaves it, still shows the folder's quiz in progress.
+
+    A record's core that was repaired by another device (a kept core, or one rebuilt from the
+    history) comes without the quiz in progress, which travels in the core and nowhere else.
+    Taking that core as it is would remove a sound quiz here without a word, and no copy of it
+    would be left anywhere (C018). A quiz that another device recorded, dropped or let expire
+    has that event in the history, and is removed as before; so is one the record replaces
+    with its own. The file kept is new to the folder's index, so the next save carries it."""
+    if any(item["path"] == store.PENDING_FILE for item in checked_load["records"].get(partkeys.CORE, [])):
+        return set()
+    mine = store.read_pending(home)
+    quiz_id = mine.get("quiz_id") if isinstance(mine, dict) else None
+    if not quiz_id or _quiz_left_open(home) != quiz_id:
+        return set()
+    return {store.PENDING_FILE}
+
+
+def _open_quiz_missing(home):
+    """Whether the history shows a quiz in progress that neither the loaded record nor this
+    folder holds (see _quiz_to_keep for how a load comes to lack it)."""
+    open_id = _quiz_left_open(home)
+    if open_id is None:
+        return False
+    for folder in (record_dir(home), home):
+        pending = store.read_pending(folder)
+        if isinstance(pending, dict) and pending.get("quiz_id") == open_id:
+            return False
+    return True
 
 
 def _file_moves(checked_load, actions, found, replace, keep):
@@ -1519,7 +1640,7 @@ def _perform(home, checked_load, moves, now):
     return {"applied": True, "status": "applied", "written": written, "removed": len(removed),
             "backups": backups, "keys": grouped, "not_held": moves["not_held"], "core": checked_load.get("core"),
             "head": {"gen": head["gen"], "plan": head["plan"], "version": version},
-            "say": _say(checked_load)}
+            "say": _say(checked_load, home)}
 
 
 def _write_record_files(home, checked_load, moves):
@@ -1617,6 +1738,7 @@ def _keep_strays(home, checked_load):
         _write_json(home, STRAYS_PATH, out)
 
 
+@store.as_writer
 def finish_pending(home, now=None):
     """Finish a load that was interrupted while being moved into place: None when there is none.
 
