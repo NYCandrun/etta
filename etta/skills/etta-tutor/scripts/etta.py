@@ -702,7 +702,8 @@ def zone_data():
 
 def cmd_set(call):
     """`set KEY VALUE` or `set KEY --file FILE`: change one setting or learner field. A name or a
-    goal is taken from a file only. Setting a time zone also stores its offset as it is now."""
+    goal is taken from a file only. Setting a time zone also stores its offset as it is now;
+    setting an offset is refused while a stored time zone decides the local day."""
     args = call.args
     if args.key in ("name", "goal") and args.value is not None:
         # Learner-typed text never goes on the command line: a shell mangles math and quotes.
@@ -713,6 +714,16 @@ def cmd_set(call):
     raw = saveable(args.value) if args.file is None else read_words(args.file)
     value = clean_setting(call.cur, args.key, raw)
     state = call.state
+    zone = (state.get("settings") or {}).get("tz")
+    if args.key == "utc_offset_minutes" and zone and zone_offset_minutes(zone, call.now) is not None:
+        # The clock follows the zone name whenever it can be used here (clock._tzinfo), so the
+        # offset would be stored and never read. Refuse it instead of reporting a change that
+        # changes nothing. Where the name cannot be used here, the clock reads the offset, so
+        # the offset is taken.
+        raise EttaError("E_BAD_SETTING", "The time zone %r is set and decides the local day, so an offset "
+                        "would change nothing." % zone,
+                        "To change the zone: set tz <IANA name>. To use a fixed offset instead: "
+                        "set tz none, then set utc_offset_minutes <n>. Nothing was changed.")
     section = "learner" if args.key in LEARNER_SETTINGS else "settings"
     state.setdefault(section, {})[args.key] = value
     if args.key == "tz" and value:
@@ -1627,6 +1638,31 @@ def dash_values(argv, parser):
     return out
 
 
+# A load of the shared record that stopped while its files were being moved into the folder
+# leaves this marker (the sync modules' own names again, see SYNC_LINK_FILE). Only these
+# commands may run before the move is finished: `sync` finishes it, `open` finds the folder
+# and begins every sitting, and doctor and selfcheck are the health checks.
+SYNC_APPLY_FILE = "apply.json"
+SYNC_LOAD_UNFINISHED = "E_SYNC_LOAD_UNFINISHED"
+RUN_WHILE_LOAD_UNFINISHED = ("sync", "open", "doctor", "selfcheck")
+
+
+def refuse_while_load_unfinished(call):
+    """E_SYNC_LOAD_UNFINISHED for every command but RUN_WHILE_LOAD_UNFINISHED while
+    .etta-sync/apply.json exists: the folder then holds some files of the record being loaded
+    and some of what it had before. What a command recorded there would be written over when
+    `sync next` finishes the move, with nothing said, and what it read would be a mix of the
+    two. This looks only for the file, so no sync module is imported for any folder."""
+    if not call.has_home or call.args.command in RUN_WHILE_LOAD_UNFINISHED:
+        return
+    if os.path.lexists(os.path.join(call._home, store.SYNC_DIR, SYNC_APPLY_FILE)):
+        raise EttaError(SYNC_LOAD_UNFINISHED,
+                        "The shared record was being moved into this folder when a sync command was interrupted, "
+                        "so the folder holds part of that record and part of what it had before.",
+                        "Run `sync next` first: it finishes the move, and needs no call to the store for that. "
+                        "Then run this command again. Nothing was changed.")
+
+
 def run(argv):
     """Run one command. Returns (exit code, the object to print)."""
     try:
@@ -1641,6 +1677,7 @@ def run(argv):
             if year is None or not NOW_YEARS[0] <= year <= NOW_YEARS[1]:   # date arithmetic needs room
                 raise usage_error("--now must be an ISO date-time such as 2026-12-20T15:00:00Z")
         call = Call(args)
+        refuse_while_load_unfinished(call)
         return 0, finish(call, dict({"ok": True}, **args.handler(call)))
     except EttaError as exc:
         return 2, exc.to_dict()

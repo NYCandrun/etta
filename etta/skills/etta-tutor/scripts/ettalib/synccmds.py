@@ -26,6 +26,41 @@ the store: `sync unlink` removes only this folder's .etta-sync/.
 
 Folder-only use is never touched: these commands run only when the tutor runs a sync command,
 and a folder that is not linked is read, never written, by `sync status`.
+
+For the reviewer
+----------------
+What this module owns: the seven commands listed above, from the checked command line to the
+reply; .etta-sync/verify.json; the page `sync page` writes; and the words these commands give
+the tutor to relay. The work itself belongs to the modules it calls: sync.py (the steps of
+`sync next`), syncjoin.py (comparing and joining), syncload.py and syncsave.py.
+
+What it must never do: call the store; write outside the learner's folder; delete anything
+from the store; write to a folder that is not linked when asked only for its status; join two
+records without comparing them first; take .etta-sync/ away while a set-aside sitting in it is
+the only copy of some work.
+
+Invariants to hold it to:
+  - a wrong command line is refused before the folder is written (each usage error says that
+    nothing was changed, and that must stay true);
+  - a command that needs the store returns a step, and the step says which command takes its
+    outcome;
+  - `sync link --record` and `sync adopt` join only after a comparison, and where the
+    comparison asks, only with the learner's choice; another learner's record is refused first;
+  - `sync unlink` removes .etta-sync/ only when every set-aside sitting is a sitting file in
+    exports/ or has been moved there whole (_keep_set_aside), on a folder that is not linked
+    as much as on a linked one; otherwise it stops with nothing removed and a linked folder
+    still linked. Sittings it cannot list count as sittings it could not keep;
+  - `sync verify` repairs a part only from a folder whose base is the head just checked, with
+    nothing unsaved and nothing waiting (_repair), and never assumes a document's version.
+
+The best order to read it in: the names and small helpers; status with store_use and
+_warnings; page; link, then its three moves (_link_new, _link_record, _copy_here) and
+_join_again; unlink, then _clear_without_a_link, _unlink_now, _keep_set_aside, _keep_asides and
+_put_back; sitting_file; adopt; verify, then _check_record, _finish_verify and _repair.
+
+Several helpers of `sync link` take the same long list of values (the slug, the record, the
+choice, the surface, the page's link, the time and the curriculum). They are the command's own
+options, passed on unchanged, and tests call these functions by these names and parameters.
 """
 
 import json
@@ -80,6 +115,7 @@ _SAVED_ITEM = {"quiz_record": "the quiz recorded", "testout_failed": "the test-o
 # --- small helpers ------------------------------------------------------------------------------
 
 def _usage(message, fix=None):
+    """The error for a wrong command line. The default fix points to the list of sync commands."""
     return EttaError("E_USAGE", "Wrong command line: %s." % message,
                      fix or "See the sync commands in references/sync.md. Nothing was changed.")
 
@@ -97,6 +133,8 @@ def _etta_home(home, what="This sync command"):
 
 
 def _linked_home(home, what):
+    """(the absolute path of an Etta home, its link.json). A missing home or a folder that is
+    not linked is an error."""
     home = _etta_home(home, what)
     return home, syncstate.require_link(home)
 
@@ -113,18 +151,22 @@ def _only_sync_state(folder):
 
 
 def _check_slug(slug):
+    """The slug as given; one that is not text without spaces is a wrong command line."""
     if not isinstance(slug, str) or not slug.strip() or any(ch.isspace() for ch in slug):
         raise _usage("--slug needs the record page's slug")
     return slug
 
 
 def _check_surface(surface):
+    """The surface as given, or Claude Code's when none is given; an unknown one is a wrong
+    command line."""
     if surface is not None and surface not in syncsteps.SURFACES:
         raise _usage("--surface is code (Claude Code) or chat (a claude.ai chat), not %r" % (surface,))
     return surface or syncsteps.SURFACE_CODE
 
 
 def _settings(state):
+    """The learner's settings from a state, or {} when it holds none."""
     settings = state.get("settings") if isinstance(state, dict) else None
     return settings if isinstance(settings, dict) else {}
 
@@ -201,7 +243,8 @@ def status(home, now=None):
     kept on this device only have now been reported, so that the tutor tells the learner about
     each one once (section 2.2); an unlinked folder is not written at all.
 
-    Not linked: {"linked": False, "last_whole_export"}. Linked: {"linked": True,
+    Not linked: {"linked": False, "last_whole_export"}, and, only when .etta-sync/ still holds
+    something of a link that is gone, what _left_without_a_link adds. Linked: {"linked": True,
       "page": {"title", "slug", "link"} (the link when `sync link` was given it),
       "record": {"id", "learner", "learner_started"},
       "device": {"id", "label", "linked_at"},
@@ -225,6 +268,7 @@ def status(home, now=None):
     out = {"linked": False, "home": home, "last_whole_export": last_whole_export(home, now, state)}
     link = syncstate.read_link(home)
     if link is None:
+        out.update(_left_without_a_link(home))
         return out
     base = syncstate.read_base(home, damaged_as_missing=True)
     found = syncstate.scan(home, base=base)
@@ -262,6 +306,36 @@ def status(home, now=None):
 
 
 PAGE_LINK_FIELD = "page_link"   # link.json: the record page's link, when `sync link` was given it
+# The warning for a load half moved into the folder, linked or not: `sync next` finishes either.
+_WARN_LOAD_UNFINISHED = "Moving a loaded copy of the record into this folder was interrupted: run `sync next`."
+
+
+def _left_without_a_link(home):
+    """What `sync status` adds for a folder that is not linked but whose .etta-sync/ still holds
+    work: {} for an ordinary folder, which is all a folder that was never linked gets. Otherwise
+    "sittings_waiting" (set-aside sittings, which may be the only copy of that work),
+    "load_unfinished" (a join or a copy of the shared record stopped while its files were being
+    moved in) and "warnings", sentences for the tutor. Reads only."""
+    waiting = len(syncstate.aside_dirs(home))
+    half_loaded = _load_marker_present(home)
+    if not waiting and not half_loaded:
+        return {}
+    warnings = []
+    if half_loaded:
+        warnings.append(_WARN_LOAD_UNFINISHED)
+    if waiting:
+        warnings.append("This folder is not linked, but its .etta-sync/ still holds work set aside for a shared "
+                        "record (%s) that may be nowhere else. Do not delete .etta-sync/ by hand: `sync unlink` "
+                        "puts that work in exports/ before it removes anything."
+                        % ("1 sitting" if waiting == 1 else "%d sittings" % waiting))
+    return {"sittings_waiting": waiting, "load_unfinished": half_loaded, "warnings": warnings}
+
+
+def _load_marker_present(home):
+    """Whether .etta-sync/apply.json is there: a load was being moved into this folder and was not
+    finished. Only looks for the file, so that it can be asked of a folder that is not linked
+    without reading (or refusing) a marker another version of Etta wrote."""
+    return os.path.lexists(os.path.join(syncstate.sync_dir(home), syncstate.APPLY_FILE))
 
 
 def store_use(home, base):
@@ -310,7 +384,7 @@ def _warnings(report):
     if report["unknown_outcome"]:
         warnings.append("Nobody knows yet whether the last save reached the shared record: run `sync next --check`.")
     if report["load_unfinished"]:
-        warnings.append("Moving a loaded copy of the record into this folder was interrupted: run `sync next`.")
+        warnings.append(_WARN_LOAD_UNFINISHED)
     if report["not_held"]:
         warnings.append("This folder does not hold %s, which failed its check when the record was loaded."
                         % _and([item["what"] for item in report["not_held"]]))
@@ -318,6 +392,7 @@ def _warnings(report):
 
 
 def _and(items):
+    """A list in words: "", "a", "a and b", "a, b and c"."""
     items = list(items)
     if len(items) <= 1:
         return "".join(items)
@@ -472,16 +547,7 @@ def link(home, slug, new=False, record=None, choose=None, surface=None, page_lin
     now = now or clock.now()
     slug = _check_slug(slug)
     surface = _check_surface(surface)
-    if bool(new) == (record is not None):
-        raise _usage("sync link takes --new (a new record) or --record (the learner's record), one of them")
-    if record is not None and not syncids.is_record_id(record):
-        raise _usage("--record needs a record id (10 letters and digits), not %r" % (record,))
-    if choose is not None and (new or choose not in syncjoin.CHOICES):
-        raise _usage("--choose is %s, and goes with --record" % " or ".join(syncjoin.CHOICES))
-    if page_link is not None and (not isinstance(page_link, str) or not page_link.strip()):
-        raise _usage("--page-link needs the record page's link")
-    if not isinstance(home, str) or not home:
-        raise _usage("sync link needs --home, the learner's Etta folder (or an empty folder for a copy)")
+    _check_link_options(home, new, record, choose, page_link)
     home = os.path.abspath(home)
     if not (os.path.isdir(home) and store.is_home(home)):
         if record is not None and _only_sync_state(home):
@@ -511,6 +577,22 @@ def link(home, slug, new=False, record=None, choose=None, surface=None, page_lin
     if new:
         return _link_new(home, state, slug, surface, page_link, now, cur)
     return _link_record(home, state, slug, record, choose, surface, page_link, now, cur)
+
+
+def _check_link_options(home, new, record, choose, page_link):
+    """Refuse a `sync link` command line that does not say one thing to do, before anything is
+    read: exactly one of --new and --record, a record id that reads as one, --choose only with
+    --record, and a page link and a folder that are text."""
+    if bool(new) == (record is not None):
+        raise _usage("sync link takes --new (a new record) or --record (the learner's record), one of them")
+    if record is not None and not syncids.is_record_id(record):
+        raise _usage("--record needs a record id (10 letters and digits), not %r" % (record,))
+    if choose is not None and (new or choose not in syncjoin.CHOICES):
+        raise _usage("--choose is %s, and goes with --record" % " or ".join(syncjoin.CHOICES))
+    if page_link is not None and (not isinstance(page_link, str) or not page_link.strip()):
+        raise _usage("--page-link needs the record page's link")
+    if not isinstance(home, str) or not home:
+        raise _usage("sync link needs --home, the learner's Etta folder (or an empty folder for a copy)")
 
 
 def _no_history_in_common(home):
@@ -545,6 +627,8 @@ def _join_again(home, linked, slug, record, choose, surface, page_link, now, cur
 
 
 def _different_learner(home, state, slug, record, own):
+    """The refusal to link this folder to another learner's record, with the two things the
+    learner can do instead. `own` is the record id that belongs to this folder's learner."""
     name = (state.get("learner") or {}).get("name") or "this learner"
     started = clock.parse_iso(state.get("created_at"))
     since = (" (started on %s)" % _day_words(clock.today(_settings(state), started), 0)) if started else ""
@@ -649,6 +733,7 @@ def _link_record(home, state, slug, record, choose, surface, page_link, now, cur
 
 
 def _link_command(slug, record, choice=None, page_link=None):
+    """The `sync link` command line to run next, as the reply prints it."""
     words = ["sync", "link", "--slug", _shell_word(slug), "--record", record]
     if choice is not None:
         words += ["--choose", choice]
@@ -665,6 +750,7 @@ def _choices(home, comparison, command):
 
 
 def _joined_brief(joined):
+    """The part of syncjoin.join's reply that a command's reply carries under "joined"."""
     return dict((name, joined.get(name)) for name in ("case", "choice", "mode", "before_link", "shared_before_link",
                                                       "added", "replaced", "dropped", "differ", "kept", "say"))
 
@@ -677,6 +763,12 @@ _SAY_KEEP_SHARED = ("Your shared record holds everything up to now. This folder 
                     "snapshot as of today, which you can keep as a backup or delete.")
 _SAY_NEUTRAL = ("This folder is no longer linked to your shared record. It keeps everything it holds, and the page "
                 "'%s' still holds the shared record.")
+_SAY_NOT_LINKED = "This folder is not linked to a shared record, so there is nothing to unlink."
+_SAY_ASIDE_FILES = ("The work this device had set aside is in %s, so it can still be added to your shared record "
+                    "if you link this folder again.")
+_SAY_HALF_LOADED = ("A copy of your shared record was being moved into this folder when an earlier command stopped, "
+                    "and that was never finished, so this folder may hold a mix of its own files and the shared "
+                    "record's.")
 _SAY_KEPT_ASIDE = ("Some work this device had set aside could not be made into a sitting file, so I've kept it as it "
                    "was in %s. It is not lost, but %s cannot be added to a shared record the way a sitting file can.")
 KEPT_ASIDE_PREFIX = "etta-sitting-kept-"    # exports/etta-sitting-kept-<aside name>/: a set-aside sitting kept whole
@@ -705,16 +797,21 @@ def unlink(home, keep=None, surface=None, now=None, cur=None):
     Returns {"unlinked", "home", "lacking" (None, or {"work", "last_saved"}), "files" (the
     files written into exports/), "kept_aside" (the set-aside folders moved into exports/),
     "say"} or, on the first call, a step. "save_error" is added when the save the first call
-    began was refused and the unlink went ahead."""
+    began was refused and the unlink went ahead.
+
+    A folder that is not linked has nothing to unlink, and whatever .etta-sync/ it still holds is
+    removed; the reply is _clear_without_a_link's. A set-aside sitting left there is kept first,
+    in the same way.
+
+    Whenever set-aside sittings cannot be listed (.etta-sync/aside/ is there but cannot be read),
+    the command stops with E_BAD_FILE and nothing removed."""
     now = now or clock.now()
     if keep is not None and keep not in KEEPS:
         raise _usage("--keep is folder or shared, not %r" % (keep,))
     home = _etta_home(home, "sync unlink")
     link_data = syncstate.read_link(home)
     if link_data is None:
-        removed = syncstate.remove_sync_state(home)
-        return {"unlinked": False, "home": home, "removed_sync_state": removed,
-                "say": "This folder is not linked to a shared record, so there is nothing to unlink."}
+        return _clear_without_a_link(home, now)
     pending = syncstate.apply_pending(home)
     if pending is not None:
         raise syncstate.load_unfinished(pending)
@@ -731,22 +828,61 @@ def unlink(home, keep=None, surface=None, now=None, cur=None):
         try:
             reply = sync.next_step(home=home, closing=True, surface=surface, now=now, cur=cur)
         except EttaError as exc:
-            asides = syncstate.aside_dirs(home)
-            try:
-                out = _unlink_now(home, keep, now)
-            except EttaError:
-                # The unlink stopped with the folder still linked: it was not begun, so the next
-                # `sync unlink` starts from the top again.
-                syncstate.update_link(home, {UNLINK_ASKED: None})
-                raise
-            out["save_error"] = _save_error(exc, asides, out["kept_aside"])
-            return out
+            return _unlink_without_the_save(home, keep, now, exc)
         reply["after_ready"] = again
         return reply
     return _unlink_now(home, keep, now)
 
 
+def _clear_without_a_link(home, now):
+    """`sync unlink` on a folder that is not linked: remove whatever .etta-sync/ it still holds.
+
+    Such a folder may still hold set-aside sittings (a join that stopped partway, or a link.json
+    that went missing), and they may be the only copy of that work. So each is kept first,
+    exactly as the unlink of a linked folder keeps it (_keep_set_aside), and nothing is removed
+    when one cannot be kept or the sittings cannot be listed.
+
+    Returns {"unlinked": False, "home", "removed_sync_state" (whether there was a .etta-sync/),
+    "say"}, which is the whole reply for a folder that was never linked. When set-aside work
+    was kept, "files", "dirty" and "kept_aside" are added, as in unlink's reply. When a load of
+    the shared record had been half moved into the folder, "load_unfinished" is added and the
+    words say that the folder may hold a mix: the marker goes with .etta-sync/, so this reply is
+    the last place that is known."""
+    half_loaded = _load_marker_present(home)
+    files, kept = _keep_set_aside(home, now)
+    removed = syncstate.remove_sync_state(home)
+    out = {"unlinked": False, "home": home, "removed_sync_state": removed}
+    say = [_SAY_NOT_LINKED]
+    if files or kept:
+        out.update({"files": files, "dirty": list(files), "kept_aside": kept})
+    if files:
+        say.append(_SAY_ASIDE_FILES % _join_words(files))
+    if kept:
+        say.append(_SAY_KEPT_ASIDE % (_join_words(kept), "it" if len(kept) == 1 else "they"))
+    if half_loaded:
+        out["load_unfinished"] = True
+        say.append(_SAY_HALF_LOADED)
+    out["say"] = " ".join(say)
+    return out
+
+
+def _unlink_without_the_save(home, keep, now, refusal):
+    """The save `sync unlink` began was refused (`refusal`): unlink all the same, and give the
+    refusal in the reply as "save_error". Called while that refusal is being handled."""
+    asides = syncstate.aside_dirs(home)
+    try:
+        out = _unlink_now(home, keep, now)
+    except EttaError:
+        # The unlink stopped with the folder still linked: it was not begun, so the next
+        # `sync unlink` starts from the top again.
+        syncstate.update_link(home, {UNLINK_ASKED: None})
+        raise
+    out["save_error"] = _save_error(refusal, asides, out["kept_aside"])
+    return out
+
+
 def _last_job(home):
+    """The job `sync next` last worked on in this folder, from step.json, or None."""
     step = syncstate.read_step(home, damaged_as_missing=True) or {}
     ctx = step.get("data")
     return ctx.get("job") if isinstance(ctx, dict) else None
@@ -760,40 +896,24 @@ def _closing_unfinished(home):
 
 
 def _anything_to_save(home):
+    """Whether the shared record may lack something this folder has: unsaved changes, no save
+    yet, a save whose outcome nobody knows, or a set-aside sitting still waiting."""
     return bool(syncstate.scan(home)["unsaved"]) or syncstate.read_base(home, damaged_as_missing=True) is None \
         or syncstate.plan_outcome(home) == syncstate.OUTCOME_UNKNOWN or bool(syncstate.aside_dirs(home))
 
 
 def _unlink_now(home, keep, now):
+    """Unlink the folder, whether or not everything in it was saved: keep every set-aside sitting
+    (as a sitting file, or moved whole into exports/), work out what the shared record lacks,
+    then remove .etta-sync/. Returns unlink's reply. Nothing is removed before every sitting
+    is safe; when one cannot be kept, the error goes on with the folder still linked."""
     state = store.load(home)
     settings = _settings(state)
     this_year = clock.today(settings, now).year
-    exports = os.path.join(home, transfer.EXPORTS_DIR)
-    had_exports = os.path.lexists(exports)
-    files, unwritten = [], []
-    for aside in syncstate.aside_dirs(home):
-        try:
-            written = replayaside.write_sitting_file(aside, exports, now=now)
-        except (EttaError, ValueError, OSError):
-            unwritten.append(aside)
-            continue
-        files.append(os.path.relpath(written["path"], home).replace(os.sep, "/"))
+    files, kept = _keep_set_aside(home, now)
     set_aside_files = list(files)
-    # A sitting that could not be made into a sitting file is the only copy of that work, and
-    # .etta-sync/ is about to go: it is moved to exports/ first, or the unlink stops here.
-    kept = _keep_asides(home, unwritten, files, had_exports)
     base = syncstate.read_base(home, damaged_as_missing=True)
-    lacking = None
-    unsaved = bool(syncstate.scan(home, base=base)["unsaved"]) \
-        or syncstate.plan_outcome(home, base=base) == syncstate.OUTCOME_UNKNOWN
-    if base is None:
-        lacking = {"work": "everything in this folder", "last_saved": None}
-    elif unsaved or files or kept:
-        events = _events_after(home, base["head"]["seq"])
-        work = syncjoin.summary_of_work(events)
-        lacking = {"work": work["words"] if work["events"] else "changes to its files",
-                   "last_saved": _last_saved_item(home, base["head"]["seq"], settings, this_year),
-                   "events": work["events"]}
+    lacking = _record_lacks(home, base, bool(files or kept), settings, this_year)
     if lacking is not None and keep == KEEP_SHARED and not files:
         try:
             written = sync.sitting_file(home, now=now)
@@ -801,11 +921,69 @@ def _unlink_now(home, keep, now):
         except (EttaError, ValueError, OSError):
             pass
     syncstate.remove_sync_state(home)
+    say = _unlink_words(home, keep, lacking, base is None, files, set_aside_files, kept)
+    return {"unlinked": True, "home": home, "lacking": lacking, "files": files, "dirty": list(files),
+            "kept_aside": kept, "say": say}
+
+
+def _keep_set_aside(home, now):
+    """Make every set-aside sitting safe before .etta-sync/ is removed: each becomes a sitting
+    file in exports/, and one that cannot is moved there whole (_keep_asides). Returns (the
+    sitting files written, the folders moved), both as paths inside the Etta folder.
+
+    Whoever removes .etta-sync/ calls this first, whether or not the folder is linked. When a
+    sitting cannot be kept either way (E_WRITE_FAILED), or the sittings cannot be listed
+    (E_BAD_FILE), the error goes on and the caller removes nothing."""
+    exports = os.path.join(home, transfer.EXPORTS_DIR)
+    had_exports = os.path.lexists(exports)
+    files, unwritten = _sitting_files_of_asides(home, exports, now)
+    # A sitting that could not be made into a sitting file is the only copy of that work, and
+    # .etta-sync/ is about to go: it is moved to exports/ first, or the caller stops here.
+    return files, _keep_asides(home, unwritten, files, had_exports)
+
+
+def _sitting_files_of_asides(home, exports, now):
+    """Write a sitting file into exports/ for each set-aside sitting still waiting. Returns
+    (the files written, as paths inside the Etta folder; the set-aside folders that could not
+    be made into one). An aside/ that cannot be listed stops it (E_BAD_FILE): reading that as
+    "no sittings" would let the caller remove them unseen."""
+    files, unwritten = [], []
+    for aside in syncstate.aside_dirs(home, strict=True):
+        try:
+            written = replayaside.write_sitting_file(aside, exports, now=now)
+        except (EttaError, ValueError, OSError):
+            unwritten.append(aside)
+            continue
+        files.append(os.path.relpath(written["path"], home).replace(os.sep, "/"))
+    return files, unwritten
+
+
+def _record_lacks(home, base, work_set_aside, settings, this_year):
+    """What the shared record lacks of this folder, for unlink's reply: None when it holds
+    everything, {"work", "last_saved"} for a folder that never saved, otherwise {"work",
+    "last_saved", "events"} from the history after the base head. `work_set_aside` says a
+    set-aside sitting was kept, which is work the record lacks even when no file differs."""
+    unsaved = bool(syncstate.scan(home, base=base)["unsaved"]) \
+        or syncstate.plan_outcome(home, base=base) == syncstate.OUTCOME_UNKNOWN
+    if base is None:
+        return {"work": "everything in this folder", "last_saved": None}
+    if not (unsaved or work_set_aside):
+        return None
+    events = _events_after(home, base["head"]["seq"])
+    work = syncjoin.summary_of_work(events)
+    return {"work": work["words"] if work["events"] else "changes to its files",
+            "last_saved": _last_saved_item(home, base["head"]["seq"], settings, this_year),
+            "events": work["events"]}
+
+
+def _unlink_words(home, keep, lacking, never_saved, files, set_aside_files, kept):
+    """What the tutor tells the learner once the folder is unlinked: what the shared record
+    lacks, which copy goes on (`keep`), and where set-aside work went."""
     say = []
     if lacking is not None:
         if lacking["last_saved"]:
             say.append("This folder has %s; your shared record stops at %s." % (lacking["work"], lacking["last_saved"]))
-        elif base is None:
+        elif never_saved:
             say.append("Nothing from this folder reached your shared record.")
         else:
             say.append("This folder has %s that your shared record lacks." % lacking["work"])
@@ -821,12 +999,10 @@ def _unlink_now(home, keep, now):
     else:
         say.append(_SAY_NEUTRAL % PAGE_TITLE)
     if set_aside_files and keep != KEEP_SHARED:
-        say.append("The work this device had set aside is in %s, so it can still be added to your shared record "
-                   "if you link this folder again." % _join_words(set_aside_files))
+        say.append(_SAY_ASIDE_FILES % _join_words(set_aside_files))
     if kept:
         say.append(_SAY_KEPT_ASIDE % (_join_words(kept), "it" if len(kept) == 1 else "they"))
-    return {"unlinked": True, "home": home, "lacking": lacking, "files": files, "dirty": list(files),
-            "kept_aside": kept, "say": " ".join(say)}
+    return " ".join(say)
 
 
 def _keep_asides(home, asides, written, had_exports):
@@ -836,7 +1012,7 @@ def _keep_asides(home, asides, written, had_exports):
 
     When one cannot be moved either, nothing is removed: the folders moved so far go back, the
     sitting files this call wrote (`written`) are taken away again, and E_WRITE_FAILED is raised,
-    so the folder stays linked and every set-aside sitting stays where it was."""
+    so a linked folder stays linked and every set-aside sitting stays where it was."""
     exports = os.path.join(home, transfer.EXPORTS_DIR)
     moved = []
     try:
@@ -855,8 +1031,8 @@ def _keep_asides(home, asides, written, had_exports):
                         "The work set aside in %s could not be written as a sitting file, and could not be "
                         "moved to %s/ either (%s), so this folder was not unlinked."
                         % (aside, transfer.EXPORTS_DIR, exc.strerror or exc),
-                        "Nothing was removed and the folder is still linked. Check that %s/ in the Etta folder "
-                        "is a folder that can be written to, then run sync unlink again."
+                        "Nothing was removed, and a folder that was linked still is. Check that %s/ in the Etta "
+                        "folder is a folder that can be written to, then run sync unlink again."
                         % transfer.EXPORTS_DIR)
     return [os.path.relpath(target, home).replace(os.sep, "/") for _aside, target in moved]
 
@@ -891,6 +1067,7 @@ def _save_error(exc, asides, kept):
 
 
 def _join_words(parts):
+    """A list in words: "", "a", "a and b", "a, b and c"."""
     parts = list(parts)
     if len(parts) <= 1:
         return "".join(parts)
@@ -943,6 +1120,20 @@ def adopt(home, file, choose=None, surface=None, now=None, cur=None):
     if not os.path.isfile(path):
         raise EttaError("E_BAD_FILE", "There is no file at %s." % path,
                         "Give the path of the sitting file or export the learner brought back. Nothing was changed.")
+    _check_nothing_under_way(home)
+    kind = _file_kind(path)
+    if kind == KIND_SITTING:
+        if choose is not None:
+            raise _usage("--choose is for an export; a sitting file is always added on top of the record")
+        return _adopt_sitting(home, path, surface, now, cur)
+    if kind != KIND_EXPORT:
+        raise _not_adoptable(path, kind)
+    return _adopt_export(home, path, choose, surface, now, cur)
+
+
+def _check_nothing_under_way(home):
+    """Refuse to bring a file in while this folder is in the middle of something else: a load
+    half applied, a save whose outcome nobody knows, or a `sync next` job not yet at "ready"."""
     pending = syncstate.apply_pending(home)
     if pending is not None:
         raise syncstate.load_unfinished(pending)
@@ -954,17 +1145,22 @@ def adopt(home, file, choose=None, surface=None, now=None, cur=None):
         raise _usage("sync next is in the middle of loading or saving the record",
                      "Run `sync next` and follow its steps to \"ready\", then run `sync adopt` again. Nothing was "
                      "changed.")
-    kind = _file_kind(path)
-    if kind == KIND_SITTING:
-        if choose is not None:
-            raise _usage("--choose is for an export; a sitting file is always added on top of the record")
-        aside = syncstate.new_aside_dir(home, now)
-        brought = replayaside.read_sitting_file(path, aside, home=home, now=now)
-        reply = sync.next_step(home=home, check=True, surface=surface, now=now, cur=cur)
-        reply["adopted"] = {"kind": KIND_SITTING, "file": path, "events": brought.get("events")}
-        return reply
-    if kind != KIND_EXPORT:
-        raise _not_adoptable(path, kind)
+
+
+def _adopt_sitting(home, path, surface, now, cur):
+    """Bring a sitting file back: unpack it as a set-aside sitting, then begin `sync next
+    --check`, which replays it on top of the record and saves."""
+    aside = syncstate.new_aside_dir(home, now)
+    brought = replayaside.read_sitting_file(path, aside, home=home, now=now)
+    reply = sync.next_step(home=home, check=True, surface=surface, now=now, cur=cur)
+    reply["adopted"] = {"kind": KIND_SITTING, "file": path, "events": brought.get("events")}
+    return reply
+
+
+def _adopt_export(home, path, choose, surface, now, cur):
+    """Bring an export of the same learner back: stage it in incoming/, compare, and either ask
+    the learner to choose (incoming/ is cleared again, nothing else changes) or join. A join
+    that is refused and leaves no half-applied marker clears incoming/ too."""
     staged = syncjoin.stage_export(home, path)
     incoming = staged["incoming"]
     comparison = syncjoin.compare(home, incoming=incoming, source=syncjoin.SOURCE_EXPORT, now=now)
@@ -1008,6 +1204,8 @@ def _file_kind(path):
 
 
 def _not_adoptable(path, kind):
+    """The error for a file `sync adopt` cannot bring back: an older JSON export, with the way to
+    bring it in instead, or a file that is neither a sitting file nor an export."""
     if kind == "json":
         return EttaError("E_BAD_FILE", "%s is an older export, written as JSON, which cannot be added to a shared "
                                        "record directly." % path,
@@ -1021,6 +1219,7 @@ def _not_adoptable(path, kind):
 # --- sync verify (sections 2.6 and 6.5) -------------------------------------------------------------------
 
 def _read_verify(home):
+    """verify.json, or None when it is missing, damaged or in a format this engine does not read."""
     try:
         with open(os.path.join(home, *VERIFY_PATH.split("/")), "rb") as handle:
             value = json.loads(handle.read().decode("utf-8"))
@@ -1035,22 +1234,26 @@ def _read_verify(home):
 
 
 def _write_verify(home, progress):
+    """Write verify.json: the check in progress, or its result once it is done."""
     out = dict(progress, app="Etta", kind=KIND_VERIFY, format=VERIFY_FORMAT)
     text = json.dumps(out, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     store.write_raw(home, VERIFY_PATH, text.encode("utf-8"), None)
 
 
 def _verify_list(link, cursor=None):
+    """The read step for one page of the record's full listing, answered to `sync verify`."""
     return syncsteps.list_step(link["slug"], syncids.parts_collection(link["rec"]), cursor=cursor,
                                then=THEN_VERIFY_SAVED, if_more=IF_VERIFY_MORE, if_nothing=IF_VERIFY_NOTHING)
 
 
 def _verify_get(link, path):
+    """The read step for one document on its own, answered to `sync verify`."""
     return syncsteps.get_step(link["slug"], path, then=THEN_VERIFY_SAVED, if_more=IF_VERIFY_MORE,
                               if_nothing=IF_VERIFY_NOTHING)
 
 
 def _printed(home, step, surface, **fields):
+    """A step as the command prints it: worded for the surface, with "home" and any more fields."""
     reply = syncsteps.for_surface(step, surface)
     reply["home"] = home
     reply.update(fields)
@@ -1081,15 +1284,7 @@ def verify(home, saved=None, cursor=None, surface=None, now=None):
     now = now or clock.now()
     home, link_data = _linked_home(home, "sync verify")
     if saved is None:
-        if cursor is not None:
-            raise _usage("--cursor goes with --saved, naming the next page of the same read")
-        surface = _check_surface(surface)
-        previous = _read_verify(home) or {}
-        progress = {"rec": link_data["rec"], "round": 1, "phase": PHASE_LISTING, "reads": [], "gets": [],
-                    "surface": surface, "started_at": clock.iso(now), "usage": previous.get("usage"),
-                    "result": previous.get("result")}
-        _write_verify(home, progress)
-        return _printed(home, _verify_list(link_data), surface)
+        return _begin_verify(home, link_data, cursor, surface, now)
     progress = _read_verify(home)
     if progress is None or progress.get("phase") == PHASE_DONE or progress.get("rec") != link_data["rec"]:
         raise _usage("no sync verify is waiting for a saved file",
@@ -1101,12 +1296,7 @@ def verify(home, saved=None, cursor=None, surface=None, now=None):
         raise _usage("--cursor needs the nextCursor text the reply gave")
     collection = syncids.parts_collection(link_data["rec"])
     if saved.strip().lower() != sync.NOTHING_SAVED:
-        read = syncsteps.read_saved(saved, collection=collection, allow_too_large=True)
-        if read["file"] not in progress["reads"]:
-            progress["reads"].append(read["file"])
-        for path in read["too_large"]:
-            if path and path not in progress["gets"]:
-                progress["gets"].append(path)
+        _note_verify_read(progress, saved, collection)
     phase = progress["phase"]
     if phase == PHASE_LISTING and cursor:
         _write_verify(home, progress)
@@ -1116,10 +1306,7 @@ def verify(home, saved=None, cursor=None, surface=None, now=None):
     if phase == PHASE_RECHECK:
         moved = _head_moved(progress, collection)
         if moved and progress["round"] < C.LOAD_ROUNDS:
-            _remove_reads(home, link_data, progress)
-            progress.update(round=progress["round"] + 1, phase=PHASE_LISTING, reads=[], gets=[], rechecked=False)
-            _write_verify(home, progress)
-            return _printed(home, _verify_list(link_data), surface)
+            return _verify_listing_again(home, link_data, progress, surface)
         progress["rechecked"] = True
         progress["phase"] = PHASE_GETS
     if progress["gets"]:
@@ -1133,6 +1320,40 @@ def verify(home, saved=None, cursor=None, surface=None, now=None):
         _write_verify(home, progress)
         return _printed(home, _verify_get(link_data, syncids.head_path(link_data["rec"])), surface)
     return _finish_verify(home, link_data, progress, checked, surface, now)
+
+
+def _begin_verify(home, link_data, cursor, surface, now):
+    """The first call of `sync verify`: start a new check in verify.json, carrying over what the
+    last one measured and found for `sync status`, and print the listing's first page."""
+    if cursor is not None:
+        raise _usage("--cursor goes with --saved, naming the next page of the same read")
+    surface = _check_surface(surface)
+    previous = _read_verify(home) or {}
+    progress = {"rec": link_data["rec"], "round": 1, "phase": PHASE_LISTING, "reads": [], "gets": [],
+                "surface": surface, "started_at": clock.iso(now), "usage": previous.get("usage"),
+                "result": previous.get("result")}
+    _write_verify(home, progress)
+    return _printed(home, _verify_list(link_data), surface)
+
+
+def _note_verify_read(progress, saved, collection):
+    """Take in the file a read saved: remember it among the reads, and queue each document that
+    was too large for a listing to be read on its own. Nothing is noted twice."""
+    read = syncsteps.read_saved(saved, collection=collection, allow_too_large=True)
+    if read["file"] not in progress["reads"]:
+        progress["reads"].append(read["file"])
+    for path in read["too_large"]:
+        if path and path not in progress["gets"]:
+            progress["gets"].append(path)
+
+
+def _verify_listing_again(home, link_data, progress, surface):
+    """A save landed while the listing was read: drop the files read so far and list the record
+    again, as the next round."""
+    _remove_reads(home, link_data, progress)
+    progress.update(round=progress["round"] + 1, phase=PHASE_LISTING, reads=[], gets=[], rechecked=False)
+    _write_verify(home, progress)
+    return _printed(home, _verify_list(link_data), surface)
 
 
 def _head_moved(progress, collection):
@@ -1150,6 +1371,8 @@ def _head_moved(progress, collection):
 
 
 def _remove_reads(home, link_data, progress):
+    """Remove the files the reads of this check saved, as best this surface allows. Returns
+    {"inputs_removed", "inputs_kept"}; a file that can no longer be read is passed over."""
     reads = []
     for path in progress["reads"]:
         try:
@@ -1214,6 +1437,9 @@ def _check_record(home, link_data, progress, now):
 
 
 def _finish_verify(home, link_data, progress, checked, surface, now):
+    """End a check: remove the files read, write the strays for the next save, begin a repair
+    when one can be made, keep the result in verify.json, and return the last step (the
+    repair's write step, or a ready step) with the report and the words for the learner."""
     rec = link_data["rec"]
     removed = _remove_reads(home, link_data, progress)
     head = checked["head"]
@@ -1271,6 +1497,7 @@ def _repair(home, link_data, checked, now):
     head, version = checked["head"], checked["head_version"]
 
     def every(reason):
+        """No repair, and the same reason for every damaged part."""
         return None, [{"key": key, "what": syncpack.describe_key(key), "reason": reason} for key in damaged]
 
     base = syncstate.read_base(home, damaged_as_missing=True)
@@ -1287,16 +1514,7 @@ def _repair(home, link_data, checked, now):
     found = syncstate.scan(home, base=base)
     if found["unsaved"] or not found["trusted"]:
         return every("this folder has changes the record lacks; save them with `sync next` first")
-    streams, cannot = {}, []
-    for key in damaged:
-        entry = head["parts"][key]
-        files = found["parts"].get(key)
-        stream = _same_stream(home, key, files, entry) if files else None
-        if stream is None:
-            cannot.append({"key": key, "what": syncpack.describe_key(key),
-                           "reason": "this folder does not hold exactly the files that part held"})
-        else:
-            streams[key] = stream
+    streams, cannot = _intact_streams(home, damaged, head, found)
     if not streams:
         return None, cannot
     limit = syncsteps.call_limit(link_data.get("call_limit"))
@@ -1321,6 +1539,22 @@ def _repair(home, link_data, checked, now):
               "plan": made["plan"], "calls": len(record["calls"]), "documents": documents,
               "freed": made["head"]["free"], "adopted": made["adopted"]}
     return {"step": sent["step"], "report": report}, cannot
+
+
+def _intact_streams(home, damaged, head, found):
+    """Which damaged parts this folder holds intact: ({key: its files packed again}, [{"key",
+    "what", "reason"}] for each part whose files here are not exactly the ones the part held)."""
+    streams, cannot = {}, []
+    for key in damaged:
+        entry = head["parts"][key]
+        files = found["parts"].get(key)
+        stream = _same_stream(home, key, files, entry) if files else None
+        if stream is None:
+            cannot.append({"key": key, "what": syncpack.describe_key(key),
+                           "reason": "this folder does not hold exactly the files that part held"})
+        else:
+            streams[key] = stream
+    return streams, cannot
 
 
 def _same_stream(home, key, files, entry):
