@@ -526,11 +526,11 @@ Then say what you want ("teach me calculus", "quiz me", "what should I study tod
 
 ## Where things stand
 
-- The engine passes its full test suite, about 3,000 tests, which is kept with the build tools and the curriculum sources in a separate development repository.
+- The engine passes its full test suite, about 3,100 tests, which is kept with the build tools and the curriculum sources in a separate development repository.
 - The teaching was tested with simulated learners over many sittings, and a first round of fixes from that test is included here. Those fixes have not been tested again in full sittings.
 - Keeping one record across devices has been run once against Claude's real artifact store, with a simulated learner.
 - No real learner has used Etta yet, and it has not been tried in Cowork.
-- This is version 1.13.0. The middle number counts the published revisions of this repository, so it goes up by one with every update. If you use Etta in more than one place, update it everywhere: an older version cannot open a record saved by a newer one.
+- This is version 1.14.0. The middle number counts the published revisions of this repository, so it goes up by one with every update. If you use Etta in more than one place, update it everywhere: an older version cannot open a record saved by a newer one.
 
 ## License
 
