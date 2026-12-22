@@ -143,7 +143,7 @@ _COPIES = {"events": EVENTS_FILE, "pending": PENDING_COPY, "state": STATE_COPY} 
 _PARTIAL_SUFFIX = ".partial"               # where a set-aside copy is written before it is checked
 _PARTIAL_MARKER = ".etta-partial"          # ... marked as Etta's, so a leftover can be cleared
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
-_QUIZ_ID = re.compile(r"q-(\d{4})(\d{2})\d{2}-\d{6}-[A-Za-z0-9_-]+")
+_QUIZ_ID = partkeys.QUIZ_ID
 _FEEDBACK_FROM_EVALUATION = re.compile(r"evaluation-(.+)\.json")
 _NANOSECONDS = 1000000000
 
@@ -307,7 +307,8 @@ def _before_first_difference(mine, other, found, by):
     """The point, moved back when the two histories differ before it.
 
     An identical line says nothing about the lines before it: an event line holds nothing that
-    ties it to the one before, so two devices that ran the same command in the same second
+    ties it to the one before, so two folders whose events' origins start alike (copies of one
+    folder made by hand, see store._new_origin) that ran the same command in the same second
     write the same line after different histories. When both histories hold an earlier number
     with different lines, the point is the newest shared number before the first of those (or
     there is none). An earlier point is the safe side: more is set aside, and the replay drops

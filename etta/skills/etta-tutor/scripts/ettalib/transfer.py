@@ -169,9 +169,10 @@ _UNKNOWN_NOTE = ("Rows for concepts this version of the curriculum does not have
 IMPORTS_KEPT = 20           # state["imports"]: one entry per applied import, newest last
 
 # Top-level parts of an exported state that belong to the home it is imported into.
-_HOME_OWN = ("schema_version", "skill_version", "curriculum", "created_at", "updated_at", "seq", "checksum")
+_HOME_OWN = ("schema_version", "skill_version", "curriculum", "created_at", "updated_at", "seq", "folder",
+             "checksum")
 
-_QUIZ_ID = re.compile(r"^q-\d{8}-\d{6}-[A-Za-z0-9_-]+$")
+_QUIZ_ID = partkeys.QUIZ_ID
 _PLACEMENT_QUIZ_ID = re.compile(r"^q-\d{8}-\d{6}-placement(-\d+)?$")
 _SAFE = r"[A-Za-z0-9_.-]+"
 _CARRIED_FILE = re.compile(r"^(lessons/(%s/)*%s\.md|quizzes/\d{4}-\d{2}/q-[A-Za-z0-9_-]+\.md"
@@ -232,7 +233,7 @@ MISSING_HISTORY_EVENTS = "history_events"
 
 _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
            "October", "November", "December")
-_DATED_KEY = re.compile(r"(log|quiz|report)-(\d{4})-(\d{2})-([1-5])")
+_DATED_KEY = partkeys.DATED_KEY
 _DATED_WHAT = {"log": "the history", "quiz": "the quiz records", "report": "the quiz reports and figures"}
 
 
@@ -1195,6 +1196,9 @@ def _commit_zip_import(home, loaded, zip_path, checked, concepts, unknown_concep
     the exported history's last sequence number, and the time between the export and the
     import is not counted as study time."""
     _forget_last_event(loaded)
+    # The folder the export was made in may go on being used: this one's events get origins
+    # of their own from here on, the import's event included.
+    loaded["folder"] = store.new_folder_id(now)
     today = clock.today(loaded.get("settings"), now)
     _note_import(loaded, EXPORT_KIND, today, zip_path, concepts, 0)
     payload = {"source": EXPORT_KIND, "file": os.path.basename(str(zip_path)),
@@ -1380,7 +1384,7 @@ def _read_manifest(path, archive, info):
         raise _not_an_export(path)
     version = manifest.get("export_version")
     if type(version) is int and version > C.EXPORT_VERSION:
-        raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of the skill." % path,
+        raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of Etta." % path,
                         "Update the Etta tutor skill, then import again. Nothing was changed.")
     if version != C.EXPORT_VERSION:
         raise _not_an_export(path)
@@ -1479,7 +1483,7 @@ def _zip_state(path, manifest, snapshots):
     for record in (state, marker):
         version = record.get("schema_version") if isinstance(record, dict) else None
         if type(version) is int and version > C.SCHEMA_VERSION:
-            raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of the skill." % path,
+            raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of Etta." % path,
                             "Update the Etta tutor skill, then import again. Nothing was changed.")
     if store.older_schema(state):
         raise _older_export(path, state)
@@ -1856,7 +1860,7 @@ def _read_bundle(path):
     newer_data = isinstance(state, dict) and isinstance(state.get("schema_version"), int) \
         and state["schema_version"] > C.SCHEMA_VERSION
     if (isinstance(version, int) and version > JSON_EXPORT_VERSION) or newer_data:
-        raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of the skill." % path,
+        raise EttaError("E_NEWER_SCHEMA", "%s was written by a newer version of Etta." % path,
                         "Update the Etta tutor skill, then import again. Nothing was changed.")
     if store.older_schema(state):
         raise _older_export(path, state)

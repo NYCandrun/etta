@@ -52,6 +52,13 @@ own commands: `write_raw` and `remove_raw` copy files in or delete them whole,
 engine-owned files included, keeping each file's exact modification time; and
 inside `replay_origin(original_time)` every event `commit` writes carries
 "replayed_from" in its payload, marking work from another sitting replayed here.
+
+Every event carries "origin": an id for the action it records, which stays the same
+wherever the event is copied. A new event's is made from where it was written (this
+device's id in a linked folder's .etta-sync/link.json, else the state's "folder"), the
+event's seq and its time (`_new_origin`). An event replayed from another sitting keeps
+the origin of the event it repeats (`replay_origin`), which is how a later replay knows
+that work is already in the record.
 The sync state of a linked folder lives in .etta-sync/, which write_text refuses.
 
 An import in progress: an import that replaces a folder's record (transfer.import_zip)
@@ -145,26 +152,30 @@ import unicodedata
 import zlib
 from datetime import timedelta, timezone
 
-from . import clock, constants, shape
+from . import clock, constants, partkeys, shape
 from .errors import EttaError
 
 STATE_FILE = "state.json"
 BAK_FILE = "state.json.bak"
-HISTORY_DIR = "history"
-BACKUPS_DIR = "backups"
-QUIZZES_DIR = "quizzes"
-PENDING_FILE = "pending/quiz.json"
-ARCHIVE_DIR = "archive"
+HISTORY_DIR = partkeys.HISTORY_DIR
+BACKUPS_DIR = partkeys.BACKUPS_DIR
+QUIZZES_DIR = partkeys.QUIZZES_DIR
+PENDING_FILE = partkeys.PENDING_DIR + "/quiz.json"
+ARCHIVE_DIR = partkeys.ARCHIVE_DIR
 ARCHIVE_FILE = ARCHIVE_DIR + "/history.jsonl"
 # Where a folder linked to the shared record keeps its sync state (the link, the base it
 # last loaded, a save in progress). The engine alone writes there; it is never carried.
-SYNC_DIR = ".etta-sync"
+SYNC_DIR = partkeys.SYNC_DIR
 # A load of the shared record that stopped while its files were being moved into the folder
 # leaves this file in SYNC_DIR until `sync next` has finished the move. The name and the error
 # code are the sync modules' own, written out here so that this module imports none of them
 # (tests/test_review_syncsave.py checks they agree).
 SYNC_APPLY_FILE = "apply.json"
 SYNC_LOAD_UNFINISHED = "E_SYNC_LOAD_UNFINISHED"
+# A linked folder's link to the shared record, in SYNC_DIR: its "device" is this device's own
+# id, which the origin of every event written here starts with (_new_origin). The name is the
+# sync modules' own as well (tests/test_store.py checks that the two agree).
+SYNC_LINK_FILE = "link.json"
 SLUG_MAX_CHARS = 60
 # load() replays events newer than the snapshot from the newest day files, plus
 # any day file changed after the snapshot was written.
@@ -180,11 +191,7 @@ LOCK_ABANDONED_SECONDS = 60.0    # a lock older than this was left by a command 
 # until its own event is saved (begin_import, end_import). While it is there the folder holds
 # part of a record, and load refuses it. Like the lock file, it is never carried or exported.
 IMPORT_MARK_FILE = ".etta-importing"
-# quiz_ids_on: how many days before the day it is recorded a quiz's record file is looked
-# for by its name alone. An unanswered quiz waits PENDING_QUIZ_TTL_HOURS (two days); one more
-# day is allowed for answers that were submitted and judged later. Answers judged later
-# still (submitted answers never expire) are found through the day's own history instead.
-QUIZ_LOOKBACK_DAYS = 3
+QUIZ_LOOKBACK_DAYS = constants.QUIZ_LOOKBACK_DAYS     # quiz_ids_on: the days a record file is looked for by name
 # unseal: the most a sealed text may unpack to. A quiz's answer key is some tens of kilobytes;
 # a sealed text that unpacks past this was not written by seal, and is refused before it can
 # fill the memory (a pending quiz arrives with an imported export, like any other file).
@@ -221,7 +228,7 @@ _NOT_IN_PATCH = ("seq", "updated_at", "checksum")
 _ENGINE_OWNED = (constants.MARKER_FILE, STATE_FILE, BAK_FILE, HISTORY_DIR, BACKUPS_DIR, "pending", ARCHIVE_DIR,
                  SYNC_DIR)
 
-_QUIZ_ID = re.compile(r"^q-(\d{4})(\d{2})\d{2}-\d{6}-[A-Za-z0-9_-]+$")
+_QUIZ_ID = partkeys.QUIZ_ID
 _BACKUP_NAME = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.json$")
 _DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 
@@ -482,6 +489,7 @@ def new_state(settings, learner, now):
         "created_at": stamp,
         "updated_at": stamp,
         "seq": 0,
+        "folder": new_folder_id(now),
         "settings": merged_settings,
         "learner": merged_learner,
         "onboarding": {"complete": False, "placement": None},
@@ -493,6 +501,21 @@ def new_state(settings, learner, now):
         "activity": {"seconds": {}, "last_event_at": None, "last_event_kind": None},
         "projects": {},
     }
+
+
+def new_folder_id(now):
+    """A value for the state's "folder": "f" and the time the folder's record was started
+    there (by init or by an import), as 20261221T150000Z. It names the folder in the origin
+    of every event written while the folder is not linked to a shared record (_new_origin),
+    so that two folders holding copies of one record give their events different origins.
+    It is worked out from the time alone, so the same commands at the same times write the
+    same record."""
+    return "f" + _compact_time(now)
+
+
+def _compact_time(when):
+    """A time as 20261221T150000Z (UTC, whole seconds)."""
+    return clock.iso(when).replace("-", "").replace(":", "")
 
 
 def init_home(home, settings, learner, now=None):
@@ -911,7 +934,7 @@ def _refuse_newer_schema(record):
     version = record.get("schema_version") if isinstance(record, dict) else None
     if isinstance(version, int) and version > constants.SCHEMA_VERSION:
         raise EttaError("E_NEWER_SCHEMA",
-                        "This Etta folder was written by a newer version of the skill "
+                        "This Etta folder was written by a newer version of Etta "
                         "(data format %d; this version reads up to %d)." % (version, constants.SCHEMA_VERSION),
                         "Update the Etta tutor skill, then try again. Nothing was changed.")
 
@@ -1369,50 +1392,69 @@ def commit(home, state, event_type, payload, now=None):
     "curriculum_upgrade" event is logged first, with its own seq.
 
     Inside replay_origin(), the event's payload also carries "replayed_from" (the
-    caller's payload is copied, not changed). The curriculum_upgrade event logged
-    ahead of it is this skill's own doing, not replayed work, so it carries none.
+    caller's payload is copied, not changed) and, when the block names them, the
+    event takes the origin of the event it repeats and its payload carries
+    "replayed_quiz". The curriculum_upgrade event logged ahead of it is this skill's
+    own doing, not replayed work, so it carries none of them and has an origin of its
+    own.
     """
     now = now or clock.now()
     dirty = []
+    origin = None
     _refuse_wrong_kinds(state)
     with _save_lock(home):
         if state.get("_curriculum_changed"):
             dirty.extend(_log_curriculum_upgrade(home, state, now))
         if _REPLAY_ORIGIN:
-            payload = dict(payload or {}, replayed_from=_REPLAY_ORIGIN[-1])
+            replayed_from, origin, quiz_id = _REPLAY_ORIGIN[-1]
+            payload = dict(payload or {}, replayed_from=replayed_from)
+            if quiz_id is not None:
+                payload["replayed_quiz"] = quiz_id
         touch_activity(state, event_type, now)
         state["seq"] = int(state.get("seq") or 0) + 1
         state["updated_at"] = clock.iso(now)
-        for rel in _save_held(home, state, event_type, payload, now):
+        for rel in _save_held(home, state, event_type, payload, now, origin):
             if rel not in dirty:
                 dirty.append(rel)
     return {"seq": state["seq"], "dirty": dirty, "removed": _take_removed(state, dirty)}
 
 
-# The original times of the replays under way, innermost last (see replay_origin).
+# The replays under way, innermost last: (the original time, the original event's origin
+# or None, the original quiz id or None) of each (see replay_origin).
 _REPLAY_ORIGIN = []
 
 
 @contextlib.contextmanager
-def replay_origin(original_time):
+def replay_origin(original_time, origin=None, quiz_id=None):
     """Mark every event `commit` writes inside this block as replayed work.
 
     For the replay of a sitting that could not be saved to the shared record (the
     sync modules' replay): each action of that sitting is run again, through the
     engine's own commands, on top of the newer record, and stamped with a new time.
     Inside the block, commit adds "replayed_from": <the action's original time> to
-    every payload it writes, so the history shows where each event came from and a
-    later replay can tell an action that already landed from a new one.
+    every payload it writes, so the history shows where each event came from.
+
+    `origin` is the "origin" of the event being repeated. Every event written inside
+    the block takes it in place of an origin of its own, so the action keeps one id
+    wherever it is copied or replayed, and a later replay can tell an action that
+    already landed from a new one by that id alone. One action may be repeated by
+    more than one event (a quiz recorded again is started, answered and recorded);
+    they share the origin and differ in their type. Without `origin` (the replayed
+    work has no event of its own) each event gets a new one.
+
+    `quiz_id` is the id the quiz had in the sitting being replayed, for the events of
+    a quiz: commit adds it to every payload as "replayed_quiz". A quiz started again
+    gets a new quiz id, and this is what ties the two together.
 
     `original_time` is a datetime (one without a time zone is taken as UTC), or ISO
     time text as an event's "at" holds it, kept as given apart from surrounding spaces
     so that it compares equal to that "at". Yields the text written. Blocks may nest;
     the innermost wins, and leaving a block restores the one around it. A replay of an
     event that was itself replayed should pass that event's own "replayed_from", so
-    the time of the first sitting is kept.
+    the time of the first sitting is kept; its origin is already the first sitting's.
     """
     stamp = _origin_text(original_time)
-    _REPLAY_ORIGIN.append(stamp)
+    _REPLAY_ORIGIN.append((stamp, origin, quiz_id))
     try:
         yield stamp
     finally:
@@ -1421,7 +1463,24 @@ def replay_origin(original_time):
 
 def replaying():
     """The original time "replayed_from" carries inside replay_origin(), else None."""
-    return _REPLAY_ORIGIN[-1] if _REPLAY_ORIGIN else None
+    return _REPLAY_ORIGIN[-1][0] if _REPLAY_ORIGIN else None
+
+
+def _new_origin(home, state, now):
+    """The origin of a new event: where it was written, its seq and its time, as
+    d4k9x2m7pq-41-20261221T150000Z.
+
+    Where it was written is this device's id when the folder is linked to a shared record
+    (the "device" of .etta-sync/link.json: every device and every chat has its own), and
+    otherwise the state's "folder". Two devices that go on from the same record write events
+    with the same seq, and may write them in the same second; the first part is what keeps
+    their origins apart. Two folders that are not linked and hold copies of one record made
+    by hand (not by an import, which gives the new folder its own "folder") share that part:
+    their events have the same origin only at the same seq in the same second."""
+    link = _as_dict(_read_json(os.path.join(home, SYNC_DIR, SYNC_LINK_FILE)))
+    device = link.get("device")
+    source = device if isinstance(device, str) and device else state["folder"]
+    return "%s-%d-%s" % (source, state["seq"], _compact_time(now))
 
 
 def _origin_text(original_time):
@@ -1477,7 +1536,8 @@ def _log_curriculum_upgrade(home, state, now):
     state["seq"] = int(state.get("seq") or 0) + 1
     local_date = clock.today(state.get("settings"), now).isoformat()
     event = {"seq": state["seq"], "at": clock.iso(now), "date": local_date,
-             "engine": constants.SKILL_VERSION, "type": "curriculum_upgrade", "payload": payload,
+             "engine": constants.SKILL_VERSION, "origin": _new_origin(home, state, now),
+             "type": "curriculum_upgrade", "payload": payload,
              "patch": {"concepts": {}, "curriculum": _current_curriculum()}}
     history_rel = _day_file(home, local_date)
     try:
@@ -1842,8 +1902,10 @@ def _refuse_if_logged(home, seq):
                         "Run one Etta command at a time; run status, then repeat the last step.")
 
 
-def _save_held(home, state, event_type, payload, now):
-    """_save, for a caller that holds the save lock.
+def _save_held(home, state, event_type, payload, now, origin=None):
+    """_save, for a caller that holds the save lock. `origin` is the origin the event takes
+    when it repeats another (commit, inside replay_origin); without it the event gets a new
+    one (_new_origin).
 
     Everything that can refuse the save comes before the first write: a state in which this
     change put the wrong kind of value (E_WRITE_FAILED, asked by `commit` and `_save` before
@@ -1873,6 +1935,7 @@ def _save_held(home, state, event_type, payload, now):
         "at": clock.iso(now),
         "date": local_date,
         "engine": constants.SKILL_VERSION,       # the version of the engine that wrote this event
+        "origin": origin or _new_origin(home, snapshot, now),
         "type": event_type,
         "payload": payload or {},
         "patch": _make_patch({} if full else base, snapshot),
