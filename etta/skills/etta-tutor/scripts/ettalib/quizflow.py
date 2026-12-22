@@ -828,10 +828,30 @@ def submit(home, state, cur, answers, now, blank_rest=False):
 
 
 def judging(home, state, now):
-    """The tutor's lists from the last submit again (nothing is changed)."""
+    """The tutor's lists for the submitted answers again (nothing is changed): what
+    `quiz submit` with no file returns. They are worked out as `record` will read them
+    (_checked_now), so they are right for answers submitted before the engine was updated too."""
     pending = _submitted(home, now)
-    return _judging_lists(pending, store.unseal(pending["sealed"]),
-                          store.unseal(pending["objective"]))
+    questions = store.unseal(pending["sealed"])
+    return _judging_lists(pending, questions, _checked_now(pending, questions))
+
+
+def _checked_now(pending, questions):
+    """The key's verdict on every submitted answer, worked out now.
+
+    `submit` seals its verdicts into the quiz in progress, and a quiz can wait there for any
+    length of time. The checker those verdicts came from may since have been corrected (it
+    once credited "5 mW" for the option "5 MW", and a blank for the key "="), so `record` and
+    the lists `quiz submit` shows again never read a verdict from the file: they check the
+    answers again. For answers submitted by this engine the two are the same."""
+    return {q["id"]: grading.grade_objective(q, pending["answers"][q["id"]]) for q in questions}
+
+
+def _credited_then(pending):
+    """Ids of the answers the checker credited when they were submitted, as the quiz in
+    progress has them sealed (`record` compares them with what the checker says now)."""
+    sealed = store.unseal(pending["objective"])
+    return [qid for qid, keyed in sealed.items() if isinstance(keyed, dict) and keyed.get("verdict") == "correct"]
 
 
 def _answers(obj, questions, blank_rest, saved=None):
@@ -945,8 +965,8 @@ def record(home, state, cur, judgments, felt, now):
         "created_at": pending["created_at"], "recorded_at": clock.iso(now),
         "hash": pending["hash"], "felt": felt, "questions": questions,
         "answers": pending["answers"],
-        "results": _results(questions, pending["answers"],
-                            store.unseal(pending["objective"]), judgments),
+        "results": _results(questions, pending["answers"], _checked_now(pending, questions),
+                            judgments, credited_then=_credited_then(pending)),
     }
     if pending.get("concepts"):
         quiz["concepts"] = list(pending["concepts"])
@@ -989,11 +1009,16 @@ def _judgments(obj, felt):
     return obj, felt
 
 
-def _results(questions, answers, objective, judgments):
+def _results(questions, answers, objective, judgments, credited_then=()):
     """One final result per question, in question order: the key's verdict with the tutor's
-    judgment merged in, plus what the learner wrote and what the key holds."""
+    judgment merged in, plus what the learner wrote and what the key holds.
+
+    `credited_then`: ids of the answers the checker credited when they were submitted. One
+    of them that the checker now marks wrong (the engine was updated in between) was never
+    shown to the tutor, so it is not recorded as wrong until the tutor has looked at it."""
     judged = _by_question(judgments, questions, "judgments")
     problems = [grading.judgment_problem(q, objective[q["id"]], judged.get(q["id"]))
+                or _unseen_problem(q, objective[q["id"]], answers[q["id"]], judged.get(q["id"]), credited_then)
                 for q in questions]
     problems = [problem for problem in problems if problem]
     if problems:
@@ -1008,6 +1033,24 @@ def _results(questions, answers, objective, judgments):
         result["correct_answer"] = keyed["correct_answer"] if keyed else None
         results.append(result)
     return results
+
+
+def _unseen_problem(question, keyed, answer, judgment, credited_then):
+    """Why an answer the checker now marks wrong cannot be recorded yet, or None.
+
+    Only for an answer that was credited when it was submitted and is marked wrong by the
+    checker now: it was in `auto_correct` then, so the tutor has neither verified it nor
+    diagnosed it. A judgment that names its error pattern, or overrides it, shows that the
+    tutor has. A blank needs no look: it is wrong whoever reads it."""
+    if (question["id"] not in credited_then or not answer or keyed is None
+            or keyed["verdict"] != "incorrect"):
+        return None
+    judgment = judgment if isinstance(judgment, dict) else {}
+    if judgment.get("override") is not None or grading.sanitize_pattern(judgment.get("error_pattern")):
+        return None
+    return ("%s was credited when the answers were submitted, and the checker, corrected since, now marks "
+            "it wrong: run quiz submit with no file for the lists as they stand now, re-derive it, and "
+            'give its "error_pattern", or override it with a basis if the answer is right' % question["id"])
 
 
 def _refuse_empty(quiz, code):
@@ -2256,6 +2299,7 @@ def amend(home, state, cur, quiz_id, changes, now):
                             % quiz_id,
                             "Explain the correction to the learner; the next quiz or review on the concept "
                             "records where they really stand.")
+    _catch_up_relabels(quiz)
     was_a_pass = quiz["kind"] == "testout" and bool(quiz.get("passed"))
     amended = _amend_results(quiz, changes, now)
     _refuse_empty(quiz, "E_BAD_AMEND")
@@ -2530,8 +2574,9 @@ def _relabel(home, state, cur, quiz, changes, now, owed=None):
         if pattern == result["pattern"]:
             raise _bad_amend("%s is already labeled %s." % (qid, pattern))
         note = " ".join(str(change.get("note") or "").split()) or None
+        # "in_record": the record's own copy of the mistakes is moved too (_move_in_record).
         log[qid] = {"at": clock.iso(now), "was": {"pattern": result["pattern"], "note": result["note"]},
-                    "reason": _clip(reason, MISTAKE_NOTE_MAX_CHARS)}
+                    "reason": _clip(reason, MISTAKE_NOTE_MAX_CHARS), "in_record": True}
         old = dict(result)
         result.update({"pattern": pattern, "note": _clip(note, MISTAKE_NOTE_MAX_CHARS)})
         q = by_id[qid]
@@ -2564,6 +2609,39 @@ def _relabel(home, state, cur, quiz, changes, now, owed=None):
     if owed is not None:
         out["saved_earlier"] = owed["event"].get("at")
     return out
+
+
+def _catch_up_relabels(quiz):
+    """Before a correction: move, in the record's own copy of the mistakes, each relabel that
+    an earlier engine logged without moving it there (its log entry has no "in_record").
+
+    That engine moved the mistake on the concept's row only. A correction takes the quiz's
+    mistakes off the row by the record's copy (_without_the_quiz), so with the copy still
+    under the first label the new label stayed on the row and was counted a second time. A
+    correction saved since the relabel (one with a later time; on a sheet, one of the same
+    concept) wrote the copy again from the row, new label included: nothing is moved then.
+    Nor for an answer since counted as right, whose mistake is no longer kept. Marked either
+    way, so that it is looked at once."""
+    by_id = {q["id"]: q for q in quiz["questions"]}
+    results = {result["id"]: result for result in quiz["results"]}
+    amended = quiz.get("amended") if isinstance(quiz.get("amended"), dict) else {}
+    log = quiz.get("relabeled") if isinstance(quiz.get("relabeled"), dict) else {}
+    for qid, entry in log.items():
+        if not isinstance(entry, dict) or entry.get("in_record") or qid not in results or qid not in by_id:
+            continue
+        entry["in_record"] = True
+        q, result = by_id[qid], results[qid]
+        cid = q.get("concept_id") or quiz.get("concept")
+        if result["verdict"] == "correct":
+            continue
+        since = [other for other, change in amended.items() if isinstance(change, dict)
+                 and str(change.get("at") or "") >= str(entry.get("at") or "")
+                 and (quiz["kind"] not in SHEET_KINDS or (by_id.get(other) or {}).get("concept_id") == cid)]
+        if since:
+            continue
+        first = entry.get("was") if isinstance(entry.get("was"), dict) else {}
+        old = dict(result, pattern=first.get("pattern"), note=first.get("note"))
+        _move_in_record(quiz, cid, _mistakes(quiz, [(q, old)])[0], _mistakes(quiz, [(q, result)])[0])
 
 
 def _move_in_record(quiz, cid, old, new):
