@@ -48,8 +48,9 @@ WHAT THIS MODULE OWNS
 
 Writing "log" (begin, add) and the two event fields (event_fields); every reading of them;
 and the three questions built on them: which judgments give a quiz's first results again
-(first_judgments), which changes an event committed (event_ref, changes_of), and whether a
-record file is behind its history (owed).
+(first_judgments, with the answers the key credited then and no longer does), which changes
+an event committed (event_ref, changes_of), and whether a record file is behind its history
+(owed).
 
 WHAT IT MUST NEVER DO
 
@@ -68,8 +69,9 @@ that decide whether a command sent again is the one that was saved.
 
 import collections
 import copy
+from typing import Dict, Final, List, Optional, Union, cast
 
-from . import grading, store
+from . import grading, store, typed
 from .errors import EttaError
 
 RECORD = "record"
@@ -81,15 +83,15 @@ SAME = "same"
 OTHER = "other"
 
 # The fields of a question's first result that entry 1 keeps (the two marks only when set).
-_RESULT_FIELDS = ("verdict", "score", "pattern", "note", "feedback", "overridden",
-                  "set_aside", "not_transfer")
+_RESULT_FIELDS: Final = ("verdict", "score", "pattern", "note", "feedback", "overridden",
+                         "set_aside", "not_transfer")
 # The event types that commit a change, and where the record keeps each one's questions.
 _VIEW_OF = {"quiz_amend": "amended", "quiz_relabel": "relabeled"}
 
 
 # --- writing -----------------------------------------------------------------------------
 
-def begin(quiz, judgments, felt):
+def begin(quiz: typed.QuizBeingGraded, judgments: Dict[str, typed.Judgment], felt) -> None:
     """Start the log of a quiz that `quiz record` has just graded: entry 1, the recording.
 
     `quiz` holds its "recorded_at" and its "results" as first graded; `judgments` is
@@ -100,32 +102,42 @@ def begin(quiz, judgments, felt):
         "judgments": {qid: copy.deepcopy(judgment) for qid, judgment in judgments.items()
                       if isinstance(judgment, dict)},
         "felt": felt,
-        "results": {result["id"]: {name: copy.deepcopy(result[name]) for name in _RESULT_FIELDS
-                                   if name in result}
-                    for result in quiz["results"]}}]
+        "results": {result["id"]: _as_first_graded(result) for result in quiz["results"]}}]
 
 
-def add(quiz, command, changes, at):
+def _as_first_graded(result: typed.Result) -> typed.Graded:
+    """What the log keeps of a result as first graded: a copy of the fields a correction or
+    a relabel may change (_RESULT_FIELDS), in that order."""
+    return cast(typed.Graded, {name: copy.deepcopy(result[name]) for name in _RESULT_FIELDS if name in result})
+
+
+def add(quiz: typed.QuizRecord, command, changes: Dict[str, typed.Change], at) -> int:
     """Add the entry of a correction (AMEND) or a relabel (RELABEL) that has just been
     applied to `quiz`, and return its number.
 
     `changes` is {question id: the change as sent}, and `at` the time the command is saved
     (ISO text). The record has a log: quizflow.amend refuses one that has none (has_log)."""
-    log = _log_of(quiz)
-    entry = {"n": len(log) + 1, "command": command, "at": at,
-             "changes": {qid: copy.deepcopy(change) for qid, change in changes.items()}}
+    log = _own_log(quiz)
+    entry: typed.LogEntry = {"n": len(log) + 1, "command": command, "at": at,
+                             "changes": {qid: copy.deepcopy(change) for qid, change in changes.items()}}
     log.append(entry)
     return entry["n"]
 
 
-def event_fields(quiz):
+def event_fields(quiz: typed.QuizRecord):
     """The payload fields for the event that commits the entry `add` has just made:
     {"log_n", "changes"}."""
-    log = _log_of(quiz)
+    log = _own_log(quiz)
     return {"log_n": log[-1]["n"], "changes": copy.deepcopy(log[-1]["changes"])}
 
 
-def _log_of(record):
+def _own_log(quiz: typed.QuizRecord) -> List[typed.LogEntry]:
+    """The log of a record that is being changed. It has one: quizflow refuses to change a
+    record without (has_log) before it calls `add`, so nothing is checked again here."""
+    return cast(List[typed.LogEntry], _log_of(quiz))
+
+
+def _log_of(record: Union[typed.QuizRecord, typed.PartialRecord]) -> Optional[List[typed.LogEntry]]:
     """The record's log when it has one that starts with the recording, else None."""
     log = record.get("log")
     if (isinstance(log, list) and log and all(isinstance(entry, dict) for entry in log)
@@ -136,14 +148,14 @@ def _log_of(record):
 
 # --- reading: the entries of a record ------------------------------------------------------
 
-def has_log(record):
+def has_log(record: typed.QuizRecord) -> bool:
     """Whether a quiz record holds its log: a list of entries that starts with the
     recording. Every record this engine writes does; one that does not was changed by hand
     or damaged, and no command is worked out for it."""
     return _log_of(record) is not None
 
 
-def entries(record):
+def entries(record: Union[typed.QuizRecord, typed.PartialRecord]) -> List[typed.LogEntry]:
     """The entries of a quiz record's log, oldest first: copies, for reading. Empty for a
     record without a log (has_log)."""
     log = _log_of(record)
@@ -152,7 +164,7 @@ def entries(record):
 
 # --- reading: the first grading ------------------------------------------------------------
 
-def first_judgments(record):
+def first_judgments(record: typed.QuizRecord):
     """{"judgments": {question id: judgment}} that give, question by question, the result the
     record held when it was first recorded, or None when they cannot be made to.
 
@@ -166,7 +178,13 @@ def first_judgments(record):
     answer counts for ("set_aside" and "not_transfer"), which decide the score and the
     credit as much as the verdict does. A record of a shape this code does not expect (a
     question that is not an object, a result without a verdict, a record changed by hand)
-    is refused the same way, by the exceptions caught below."""
+    is refused the same way, by the exceptions caught below.
+
+    One result is repeated as it was and not worked out again: an answer the key credited
+    at first grading with nothing sent for it, which the checker as it is now no longer
+    credits (_key_credited_alone). Its question id is named under KEY_CREDITED beside
+    "judgments", and no judgment is made up for it: `quiz record` credits it again when a
+    replay sends this (quizflow.record). The key is left out when there is no such answer."""
     questions = record.get("questions")
     answers = record.get("answers")
     results = {result.get("id"): result for result in record.get("results") or [] if isinstance(result, dict)}
@@ -174,12 +192,16 @@ def first_judgments(record):
     if log is None or not isinstance(questions, list) or not isinstance(answers, dict):
         return None
     out = {}
+    credited = []
     try:
         for question in questions:
             qid = question.get("id")
             result = results.get(qid)
             if result is None or qid not in answers:
                 return None
+            if _key_credited_alone(question, answers[qid], log[0]):
+                credited.append(qid)
+                continue
             judgment = _judgment_as_sent(question, answers[qid], log[0])
             if judgment is None:
                 return None
@@ -187,19 +209,42 @@ def first_judgments(record):
                 out[qid] = judgment
     except (EttaError, KeyError, TypeError, ValueError, AttributeError):
         return None
-    return {"judgments": out}
+    found: Dict[str, object] = {"judgments": out}
+    if credited:
+        found[KEY_CREDITED] = credited
+    return found
 
 
-def override_basis(record, qid):
-    """The basis the tutor gave when it overrode the answer key for one question at first
-    grading ("key_error" or "equivalent_answer"), from entry 1 of the log. None when the key
-    was not overridden then, and for a record without a log."""
+# Beside "judgments" in what first_judgments gives: the ids of the answers the key credited
+# at first grading that the checker no longer credits. Read by `quiz record` in a replay
+# alone (key_credited); in a judgments file the tutor sends, it is refused like any other
+# key beside "judgments".
+KEY_CREDITED = "key_credited"
+
+
+def key_credited(found):
+    """The question ids that `found` (what first_judgments gave) names as credited by the
+    key at first grading; none when it names none, or is not what first_judgments gives."""
+    named = _dict(found).get(KEY_CREDITED)
+    return [qid for qid in named if isinstance(qid, str)] if isinstance(named, list) else []
+
+
+def override_basis(record: typed.QuizRecord, qid):
+    """The basis the tutor gave when it credited one question's answer at first grading
+    ("key_error" or "equivalent_answer"), from entry 1 of the log: the result there is
+    correct, and the judgment sent says "correct" and gives the basis. That is an override
+    of the key's "incorrect", and it is as much the tutor's verdict on an answer the checker
+    could not read ("three" where the key holds a number), which nothing marks as an
+    override (C420). None when the tutor credited nothing then or gave no basis, and for a
+    record without a log, which cannot tell."""
     log = _log_of(record)
     if log is None:
         return None
-    if not _dict(_dict(log[0].get("results")).get(qid)).get("overridden"):
+    judgment = _dict(_dict(log[0].get("judgments")).get(qid))
+    if (_dict(_dict(log[0].get("results")).get(qid)).get("verdict") != "correct"
+            or "correct" not in (judgment.get("verdict"), judgment.get("override"))):
         return None
-    return _dict(_dict(log[0].get("judgments")).get(qid)).get("basis")
+    return judgment.get("basis")
 
 
 # What a quiz's first record held for one question: the result the replayed grading must give
@@ -214,14 +259,47 @@ def _judgment_as_sent(question, answer, recording):
     keeps."""
     qid = question["id"]
     judgment = _dict(recording["judgments"].get(qid))
-    kept = recording["results"][qid]
-    first = _FirstResult(kept["verdict"], kept["score"], kept["pattern"], kept["note"],
-                         bool(kept["overridden"]), kept.get("set_aside") or None, bool(kept.get("not_transfer")))
+    first = _first_kept(recording, qid)
     objective = grading.grade_objective(question, answer)
     again = grading.apply_judgment(question, objective, judgment)
     if not _gives_again(again, first, _override_still_needed(first, objective)):
         return None
     return judgment
+
+
+def _first_kept(recording, qid):
+    """The result the log's first entry keeps for one question."""
+    kept = recording["results"][qid]
+    return _FirstResult(kept["verdict"], kept["score"], kept["pattern"], kept["note"],
+                        bool(kept["overridden"]), kept.get("set_aside") or None, bool(kept.get("not_transfer")))
+
+
+def _key_credited_alone(question, answer, recording):
+    """Whether the key credited this answer at first grading with nothing sent for it, and
+    the checker as it is now does not (it leaves the answer to the tutor, or marks it wrong).
+
+    The log's first entry shows it: it holds no judgment for the question, and the result
+    it keeps is the key's plain credit (correct, the whole score, no label, no override,
+    neither mark). With nothing sent, only the checker gives that result, so the checker of
+    the day did, and it has been made stricter since ("(3*4+2^3)" typed back for "Compute
+    3*4+2^3" was credited by 1.15.0 and is now left to the tutor). The learner sat that quiz
+    and was given that result, and nobody can be asked for a verdict now, so the answer is
+    repeated as it was graded then, and the sitting is carried with the score it had.
+
+    Nothing else is let through by this. A judgment of any kind was sent for the question,
+    or the first result is anything but that plain credit: the judgment must give the
+    first result again (_judgment_as_sent). A written answer is never the key's to credit,
+    and a blank is credited by nothing."""
+    qid = question["id"]
+    if recording["judgments"].get(qid) not in (None, {}):
+        return False
+    first = _first_kept(recording, qid)
+    if ((first.verdict, first.score, first.pattern, first.note) != ("correct", 1.0, None, None)
+            or first.overridden or first.set_aside is not None or first.not_transfer):
+        return False
+    objective = grading.grade_objective(question, answer)
+    return (objective is not None and objective["verdict"] != "correct"
+            and objective["learner_answer"] != grading.BLANK)
 
 
 def _override_still_needed(first, objective):
@@ -262,11 +340,12 @@ def changes_of(ref):
     return copy.deepcopy(ref["changes"]) if isinstance(ref.get("changes"), dict) else {}
 
 
-def held_changes(record, changes):
+def held_changes(record: Union[typed.QuizRecord, typed.PartialRecord], changes: Dict[str, typed.Change]):
     """{question id: SAME or OTHER} for each of `changes` that `record` already holds a change
     of the same kind for (a correction for a correction, a relabel for a relabel): SAME when
     it decides the same thing (_decides), OTHER when it does not. A question the record
-    holds no such change for is left out.
+    holds no such change for is left out, and so is every question when `record` is the
+    empty table a replay passes for a quiz this folder has no record of.
 
     A mistake that already carries the label a relabel would give it counts as SAME, even
     when no entry gave it (the first grading of this record noted that label)."""
@@ -287,7 +366,7 @@ def held_changes(record, changes):
     return found
 
 
-def _decides(record, qid, change):
+def _decides(record: Union[typed.QuizRecord, typed.PartialRecord], qid, change: typed.Change):
     """(basis, outcome) of one change to one question of `record`: what it decides, whatever
     words went with it. The outcome is the new label for a relabel, nothing for a basis that
     only adds a mark (a reason of grading.SET_ASIDE, or "not_transfer"), and otherwise the score the question is
@@ -306,7 +385,7 @@ def _decides(record, qid, change):
     return basis, 1.0
 
 
-def _basis(change):
+def _basis(change: typed.Change):
     """The basis of one change ("key_error", "repeat", "relabel" and so on), or None when
     the change is not an object."""
     return change.get("basis") if isinstance(change, dict) else None
@@ -329,7 +408,7 @@ def logged_changes(home):
     return found
 
 
-def owed(home, quiz):
+def owed(home, quiz: typed.QuizRecord):
     """The oldest change to a recorded quiz that the history holds and the quiz's record file
     does not show, or None: {"event", "key": "amended" or "relabeled", "ids": question ids,
     "changes": the changes as sent}.
@@ -344,7 +423,7 @@ def owed(home, quiz):
     return owed_among(quiz, logged_changes(home).get(quiz["quiz_id"]) or [])
 
 
-def owed_among(quiz, events):
+def owed_among(quiz: typed.QuizRecord, events):
     """`owed`, given the quiz's quiz_amend and quiz_relabel events, oldest first.
 
     Each event names the log entry it committed ("log_n", with the changes of that entry
@@ -368,7 +447,7 @@ def _names_its_entry(payload):
     return bool(_dict(payload.get("changes"))) and isinstance(number, int) and not isinstance(number, bool)
 
 
-def same_command(quiz, waiting, key, named):
+def same_command(quiz: typed.QuizRecord, waiting, key, named):
     """Is the command just sent the change that waits for its files (`waiting`, from owed)?
 
     `key` is "amended" or "relabeled" and `named` {question id: change} as sent now. It must

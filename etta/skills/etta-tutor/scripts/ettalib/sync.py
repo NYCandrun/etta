@@ -121,7 +121,7 @@ Hold it to these:
     (_go_on), and the stages check it again.
   - What an interrupted call must find again is kept in step.json at once (keep): the folder
     a sitting is set aside in, before the copy is made, and each sitting replayed, as soon
-    as its replay is done.
+    as its replay is done, in one write with what that replay found to say (_stage_replay).
   - A set-aside copy made by a call that then stopped is trusted only once the folder has taken
     the record (its base is the head the load read, _took): it is then the only copy of the
     sitting, and goes to the replay whatever else failed. Until then the folder still holds
@@ -550,7 +550,7 @@ def _start_in_folder(home, slug, record, surface, saved, listed, now, cur):
         if listed:
             raise _usage("this folder is already linked, so no listing of learners is needed")
         return _linked_start(home, surface, now, cur)
-    if not _only_sync_state(home):
+    if not only_sync_state(home):
         raise syncstate.not_linked(home)
     if slug is None:
         raise _usage("a new copy of the shared record needs --slug, the record page's slug")
@@ -566,10 +566,11 @@ def _records_folder(root):
     return syncstate.records_root(root)
 
 
-def _only_sync_state(folder):
+def only_sync_state(folder):
     """Whether a folder holds nothing but (perhaps) .etta-sync/: a missing or empty folder, or a
     fresh copy whose load stopped before any file was moved in. Such a folder may take a fresh
-    copy; anything else is the learner's and is never written into by a load."""
+    copy; anything else is the learner's and is never written into by a load. The one place
+    that says which: `sync link --record` (synccmds.py) asks here too."""
     try:
         # (The lock a command holds in the folder while it runs is not a file of the learner's.)
         return all(name in (syncids.SYNC_DIR, store.LOCK_FILE) for name in os.listdir(folder))
@@ -668,7 +669,7 @@ def _fresh(slug, record, surface, saved, listed, now, cur, home=None, records=No
         inputs = _inputs(syncsteps.remove_used([read], learner["record"], keep_inside=[]))
     if os.path.isdir(home) and syncstate.read_link(home) is not None:
         raise syncpack.wrong_record("the folder %s is linked to another record" % home)
-    if not _only_sync_state(home):
+    if not only_sync_state(home):
         raise syncstate.not_linked(home)
     reply = _begin_fresh_copy(home, slug, learner, surface, now, cur)
     reply.update(inputs)
@@ -1306,7 +1307,13 @@ def _note_presence(machine, head):
 
 def _stage_replay(machine, stage, event):
     """Replay every set-aside sitting not yet replayed, oldest first (replay.run is resumable: an
-    interrupted call continues where it stopped)."""
+    interrupted call continues where it stopped).
+
+    That a sitting is replayed and what its replay found to say are kept together, by one
+    write of step.json: a call stopped before that write runs the replay again, which finds
+    its work done and gives the same account, and a call stopped after it has both. Kept
+    apart, a call stopped between the two left the sitting replayed with nothing to say of
+    it, and what it had replaced was saved without a word (C423)."""
     home = machine.home
     for aside in syncstate.aside_dirs(home):
         name = os.path.basename(aside)
@@ -1316,11 +1323,11 @@ def _stage_replay(machine, stage, event):
         if not result.get("done"):
             continue
         machine.ctx["replayed"].append(name)
-        machine.keep()
-        _count_replay(home)
         if result.get("carried") or result.get("not_carried"):
             machine.ctx["replay_says"].append({"say": result.get("say"),
                                                "on_top": name in (machine.ctx.get("ours") or [])})
+        machine.keep()
+        _count_replay(home)
     return None
 
 

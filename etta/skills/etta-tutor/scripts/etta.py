@@ -33,11 +33,11 @@ The shared learner record (docs/design/SYNC.md). A folder can also be linked to
 a record kept in a private page in the learner's Claude account; it is linked
 when its .etta-sync/link.json exists. On a linked folder only:
   - a command that records a change (quiz record, quiz amend, quiz save, lesson done,
-    project record, note, set, next when it adds or clears a request, placement skip and
-    the placement quiz, import, rebuild --apply, and open when it records a curriculum
-    upgrade) adds
+    lesson notes, project record, note, set, next when it adds or clears a request,
+    placement skip and the placement quiz, import, rebuild --apply, and open when it
+    records a curriculum upgrade) adds
     "sync": {"step": the write that saves it}; a step toward a recorded change
-    (quiz new, quiz submit, quiz discard, lesson start, lesson notes, project brief,
+    (quiz new, quiz submit, quiz discard, lesson start, project brief,
     chart, dashboard) adds "sync": "later"; while an earlier save's outcome is unknown,
     either adds "sync": {"then": "sync next --check"}
   - open and status add "sync": {"linked", "unsaved", "unknown_outcome"}
@@ -349,7 +349,7 @@ def cmd_open(call):
     """
     roots = call.args.root or []
     if call.has_home and not roots:
-        return with_upgrade(call, status_payload(call))
+        return with_cut_import_notice(call, with_upgrade(call, status_payload(call)))
     looked_in = None
     if roots:
         for root in roots:
@@ -363,13 +363,27 @@ def cmd_open(call):
         homes, looked_in, suggest = found["homes"], found["looked_in"], found["suggest_home"]
     if len(homes) == 1:
         call.use(os.path.abspath(homes[0]["home"]))
-        return with_upgrade(call, dict({"found": 1}, **status_payload(call)))
+        return with_cut_import_notice(call, with_upgrade(call, dict({"found": 1}, **status_payload(call))))
     if homes:
         out = {"found": len(homes), "homes": homes}
     else:
         out = {"found": 0, "suggest_home": suggest, "probe": store.probe(suggest)}
     if looked_in is not None:
         out["looked_in"] = looked_in
+    return out
+
+
+def with_cut_import_notice(call, out):
+    """`open`'s reply, with one warning when the folder is fresh and holds the list of an import
+    that was cut short before it replaced the folder's record: what the first command of a
+    setup would be refused with there (beside_a_cut_import), message and advice, so that the
+    tutor learns it before setup starts."""
+    if store.import_journal(call.home) is None:
+        return out
+    from ettalib import transfer
+    told = transfer.beside_cut_import(call.home, call.state)
+    if told:
+        out["warnings"] = list(out.get("warnings") or []) + ["%s %s" % told]
     return out
 
 
@@ -627,12 +641,13 @@ def cmd_lesson_done(call):
 
 
 def cmd_lesson_notes(call):
-    """`lesson notes`: replace a finished lesson's saved page with a corrected one. Nothing
-    else changes and nothing is recorded, so the page goes with the next save."""
+    """`lesson notes`: replace a finished lesson's saved page with a corrected one. It records
+    no lesson; the correction itself is saved as one event, so on a linked folder it is offered
+    to the shared record like any other recorded change."""
     from ettalib import lessons
     out = lessons.rewrite_notes(call.home, call.state, call.cur, call.concept(call.args.concept), call.now,
                                 read_text(call.args.notes_file))
-    return with_sync(call, out, recorded=False)
+    return with_sync(call, out)
 
 
 def cmd_note(call):
@@ -927,7 +942,7 @@ def cmd_sync_adopt(call):
     from ettalib import synccmds
     args = call.args
     return synccmds.adopt(call.home, args.file, choose=args.choose, surface=args.surface, now=call.now,
-                          cur=call.cur)
+                          cur=call.cur, same_learner=args.same_learner)
 
 
 def cmd_sync_verify(call):
@@ -969,8 +984,8 @@ def cmd_doctor(call):
     to, the state loaded as it was saved, the quiz in progress (if any) can be read, no two
     events share a number, the history has no hole, every quiz record in the folder can be
     read, no quiz's files are behind its record, and the safety copies it holds are not all
-    unreadable. What the folder merely does not hold (a working copy) is reported and is not
-    a fault."""
+    unreadable. What the folder merely does not hold (a working copy: history, quiz records,
+    lesson pages, the files of project reviews) is reported and is not a fault."""
     from ettalib import quizflow, settings, transfer
     cur = call.cur
     shipped = curriculum_counts(cur)
@@ -1011,6 +1026,7 @@ def cmd_doctor(call):
                                                           lambda: store.safety_copies(home)))
     if failed:
         report["checks_failed"] = failed
+    _report_learner_files(report, check)
     out["home"] = report
     pending = report.get("pending_quiz")
     out["healthy"] = bool(out["healthy"] and report.get("writable") and report.get("state") == "ok"
@@ -1064,8 +1080,9 @@ def _report_history(report, check, state_known):
     """Add to doctor's `report` what transfer.record_check (`check`) found of the history:
     "history_events", the lines that read as events, and, each only when there is something
     to say, "history_unreadable_lines", "history_missing" and "history_holes". Only holes make
-    the folder unhealthy: an unreadable line is what a save that was cut off leaves behind,
-    and a history that starts late or stops early is what a working copy holds. A week of
+    the folder unhealthy (a change skipped between two entries, or an entry that has lost its
+    patch): an unreadable line is what a save that was cut off leaves behind, and a history
+    that starts late or stops early is what a working copy holds. A week of
     history that the folder's link marks as not held explains a hole, so none is reported.
     `state_known` False (no state could be loaded): what is missing cannot be counted."""
     history = check.get("history")
@@ -1079,13 +1096,14 @@ def _report_history(report, check, state_known):
     if history["holes"] and not check.get("history_not_held"):
         report["history_holes"] = {
             "count": history["holes"],
-            "note": "The history log skips this many changes between entries it does hold: a line was lost "
-                    "or damaged. The learner's record itself (state.json) is not affected; the history is "
-                    "its last fallback. If a fuller copy of history/ exists (another device, a cloud "
-                    "drive's copy, an earlier complete export), put the missing day file back and run "
-                    "doctor again. Otherwise run rebuild --apply: it keeps the record as it stands, writes "
-                    "the whole of it to the history as one entry so that the history is whole from there "
-                    "on, and names the changes whose entries are lost. Nothing more is lost."}
+            "note": "The history log has lost this many changes among the entries it holds: a line was lost "
+                    "or damaged, or an entry is there without what it changed. The learner's record itself "
+                    "(state.json) is not affected; the history is its last fallback. If a fuller copy of "
+                    "history/ exists (another device, a cloud drive's copy, an earlier complete export), "
+                    "put the missing day file back and run doctor again. Otherwise run rebuild --apply: it "
+                    "keeps the record as it stands, writes the whole of it to the history as one entry so "
+                    "that the history is whole from there on, and names the changes whose entries are "
+                    "lost. Nothing more is lost."}
 
 
 def _report_quiz_records(report, check):
@@ -1098,11 +1116,25 @@ def _report_quiz_records(report, check):
     if unreadable:
         report["quiz_records_unreadable"] = {
             "count": len(unreadable), "quizzes": unreadable[:ROWS_SHOWN],
-            "note": "Each of these quiz records is in the folder but cannot be read (a file cut short or "
-                    "damaged), so quiz review and quiz amend cannot use it, and an export is not complete. "
+            "note": "Each of these quiz records is in the folder but cannot be read as that quiz's record "
+                    "(the file is cut short or damaged, lacks something every reader of a record uses, or "
+                    "names another quiz), so quiz review and quiz amend refuse it and say what is wrong with "
+                    "the file, and an export is not complete. "
                     "The learner's progress and schedule are not affected. To repair one, put its copy "
                     "from an earlier complete export (unzip the export and copy that one file) or from "
                     "another device in its place, then run doctor again."}
+
+
+def _report_learner_files(report, check):
+    """Add to doctor's `report` what transfer.record_check (`check`) found of the lesson pages
+    and the project reviews' files, each a count and only when it is not 0:
+    "lesson_pages_missing" and "project_files_missing" (files the record names that are not in
+    the folder) and "lesson_pages_not_recorded" (lessons finished before 1.16, of whose page the
+    record says nothing, where the folder holds none: nothing says whether one is missing). All three are
+    for information: a working copy lacks these files, and the folder is still healthy."""
+    for key in ("lesson_pages_missing", "project_files_missing", "lesson_pages_not_recorded"):
+        if check.get(key):
+            report[key] = len(check[key])
 
 
 def _report_state(call, report):
@@ -1376,6 +1408,8 @@ def build_parser():
     sub = add(sync_group, "adopt", cmd_sync_adopt, "bring a sitting file or an export onto the shared record")
     sub.add_argument("--file", help="the sitting file or export")
     sub.add_argument("--choose", choices=SYNC_CHOICES)
+    sub.add_argument("--same-learner", action="store_true",
+                     help="only after the learner has said the sitting file is from their own record")
     sub.add_argument("--surface", choices=SYNC_SURFACES)
     sub = add(sync_group, "verify", cmd_sync_verify, "check every part of the shared record")
     sub.add_argument("--saved", help="the file a read saved, or none")
@@ -1451,6 +1485,63 @@ WRITERS = (
     cmd_sync_next, cmd_sync_status, cmd_sync_page, cmd_sync_link, cmd_sync_unlink, cmd_sync_sitting_file,
     cmd_sync_adopt, cmd_sync_verify,
 )
+
+
+def beside_a_cut_import(call):
+    """Whether this command is about to change a folder that holds the list of an import cut
+    short and no mark (.etta-import-journal without .etta-importing), and E_IMPORT_UNFINISHED
+    when that folder is fresh.
+
+    In a fresh folder the import can still finish, and until one does nothing may change:
+    whatever was studied, exported or linked there would take the files the import left for
+    its own, and outside `import` the engine deletes none of them (transfer.beside_cut_import
+    has the reasons, and words the refusal so that its advice works in this folder). In a
+    folder that holds progress the list stops nothing; True is returned, and without_the_list
+    removes the list once the command has worked.
+
+    Every command that holds the folder's lock is asked, but three: `import`, which deals
+    with the list itself (the same export goes on, another has those files removed first);
+    `rebuild` without --apply, which changes nothing; and any command while a shared record
+    is being loaded into the folder. A command that only reads changes nothing either. With
+    the mark in the folder, store.load refuses every command."""
+    home = folder_to_lock(call)
+    if (home is None or os.path.abspath(home) != os.path.abspath(call._home) or call.args.handler is cmd_import
+            or (call.args.handler is cmd_rebuild and not call.args.apply)
+            or store.import_journal(home) is None or store.unfinished_import(home) is not None
+            or os.path.lexists(os.path.join(home, store.SYNC_DIR, SYNC_APPLY_FILE))):
+        return False
+    try:
+        state = call.state
+    except EttaError:
+        return False                    # the command itself says why the folder does not load
+    from ettalib import transfer
+    told = transfer.beside_cut_import(home, state)
+    if told:
+        raise EttaError("E_IMPORT_UNFINISHED", told[0], "%s Nothing was changed." % told[1])
+    return True
+
+
+def without_the_list(call, out, listed):
+    """A command's reply once it has worked in a folder that holds progress and the list of a
+    cut import (`listed`, from beside_a_cut_import): the list is removed and named under
+    `removed`, with a warning where files it named were left in the folder
+    (transfer.end_cut_import). Nothing else is removed, a command that was refused removes
+    nothing, and a folder that will not let the list go keeps it without a word."""
+    if not listed:
+        return out
+    try:
+        state = call.state
+    except EttaError:
+        return out
+    from ettalib import transfer
+    removed, warning = transfer.end_cut_import(call._home, state)
+    if removed:
+        out["dirty"] = list(out.get("dirty") or [])
+        out["removed"] = list(out.get("removed") or []) + [rel for rel in removed
+                                                          if rel not in (out.get("removed") or [])]
+    if warning:
+        out["warnings"] = list(out.get("warnings") or []) + [warning]
+    return out
 
 
 def folder_to_lock(call):
@@ -1532,7 +1623,8 @@ def run(argv):
         # loaded with the lock held (call.state loads on first use, inside the handler).
         with store.writer(folder_to_lock(call)):
             refuse_while_load_unfinished(call)
-            out = finish(call, dict({"ok": True}, **args.handler(call)))
+            listed = beside_a_cut_import(call)
+            out = without_the_list(call, finish(call, dict({"ok": True}, **args.handler(call))), listed)
             as_text(out)        # a reply that cannot be printed is a bug, and is reported as one
             return 0, out
     except EttaError as exc:

@@ -51,8 +51,9 @@ import hashlib
 import json
 import math
 import re
+from typing import Dict, List, Optional, Tuple, cast
 
-from . import american, chart, constants, grading, mathq
+from . import american, chart, constants, grading, mathq, typed
 from .errors import EttaError
 
 QUESTION_TYPES = ("multiple_choice", "fill_in_blank", "free_response")
@@ -117,7 +118,8 @@ _GAP = re.compile(r"_{2,}")
 SAME_ANSWER_TOLERANCE = 0.02
 
 
-def validate(raw, kind, expect_concepts=None, phase_of=None, tagged=None, repeats_refused=True):
+def validate(raw, kind, expect_concepts=None, phase_of=None, tagged=None,
+             repeats_refused=True) -> Tuple[List[typed.Question], List[str]]:
     """Check and repair a quiz. Returns (canonical questions, warnings).
 
     `raw` is the parsed quiz file: a list of questions or {"questions": [...]}
@@ -143,7 +145,9 @@ def validate(raw, kind, expect_concepts=None, phase_of=None, tagged=None, repeat
     if kind not in constants.QUIZ_KINDS:
         raise EttaError("E_BAD_KIND", 'Unknown quiz kind "%s".' % kind,
                         "Use one of: %s." % ", ".join(constants.QUIZ_KINDS))
-    problems, warnings, questions = [], [], []
+    problems: List[str] = []
+    warnings: List[str] = []
+    questions: List[typed.Question] = []
     items = _question_list(raw, problems)
     if items is not None:
         for number, item in enumerate(items, start=1):
@@ -163,23 +167,24 @@ def validate(raw, kind, expect_concepts=None, phase_of=None, tagged=None, repeat
     return questions, warnings
 
 
-def redact(questions):
+def redact(questions: List[typed.Question]) -> List[typed.PublicQuestion]:
     """Learner-safe view: id, type, prompt, option id/text, and the drawn figure
     ({"path", "table"}) once `quiz new` has added one. Nothing from the key."""
     safe = []
     for question in questions:
-        item = {"id": question["id"], "type": question["type"], "prompt": question["prompt"]}
+        item: typed.PublicQuestion = {"id": question["id"], "type": question["type"], "prompt": question["prompt"]}
         if question.get("options") is not None:
             item["options"] = [{"id": option["id"], "text": option["text"]}
                                for option in question["options"]]
         if isinstance(question.get("figure"), dict):
-            item["figure"] = {key: question["figure"][key] for key in ("path", "table")
-                              if key in question["figure"]}
+            # A drawn figure holds both (chart.figure); nothing else it may hold is shown.
+            item["figure"] = cast(typed.Figure, {key: question["figure"][key] for key in ("path", "table")
+                                                 if key in question["figure"]})
         safe.append(item)
     return safe
 
 
-def content_hash(questions):
+def content_hash(questions: List[typed.Question]) -> str:
     """Fingerprint of a quiz's prompts, used to refuse serving the same quiz
     twice. Question order, letter case and spacing do not change it. A question
     with a figure is fingerprinted with its chart too, so "What is the slope of
@@ -188,7 +193,7 @@ def content_hash(questions):
     return hashlib.sha256("\n".join(prompts).encode("utf-8")).hexdigest()
 
 
-def question_fingerprints(questions, keep_case=False):
+def question_fingerprints(questions: List[typed.Question], keep_case=False):
     """One fingerprint per question, in order, made from what the learner sees: its prompt
     (case and spacing ignored), its figure (chart) and its option texts. A prompt reused with
     new options or a new figure is a new question; the same question in another order or
@@ -208,7 +213,7 @@ def question_fingerprints(questions, keep_case=False):
     return out
 
 
-def loose_fingerprints(questions):
+def loose_fingerprints(questions: List[typed.Question]):
     """One fingerprint per question, in order, or None: what stays the same when a question
     is copied under new wording. It is made from the numbers in the prompt (sorted), the
     option texts (sorted, case and spacing ignored), the keyed answer (the right option's
@@ -218,7 +223,7 @@ def loose_fingerprints(questions):
     little to tell a copy from a new question, and so are options made only of words
     ("yes" and "no", or the names of four laws) under a prompt without numbers, which many
     different questions share."""
-    out = []
+    out: List[Optional[str]] = []
     for question in questions:
         numbers = sorted(_number_key(found) for found in _PROMPT_NUMBER.findall(str(question.get("prompt", ""))))
         options = [option for option in question.get("options") or [] if isinstance(option, dict)]
@@ -235,7 +240,7 @@ def loose_fingerprints(questions):
     return out
 
 
-def _keyed_answer(question):
+def _keyed_answer(question: typed.Question):
     """The answer the key holds: the right option's text, or the first accepted blank."""
     for option in question.get("options") or []:
         if isinstance(option, dict) and option.get("isCorrect"):
@@ -258,7 +263,7 @@ def _folded(text):
     return " ".join(str(text).split()).lower()
 
 
-def _hashed_text(question, keep_case=False):
+def _hashed_text(question: typed.Question, keep_case=False):
     """What stands for a question in a fingerprint: its prompt with single spaces (in lower
     case unless `keep_case`), followed by its chart when it has one."""
     text = " ".join(str(question.get("prompt", "")).split())
@@ -816,7 +821,7 @@ def _check_whole_quiz(items, questions, kind, expect_concepts, problems, warning
         _check_probes(items, expect_concepts, problems)
 
 
-def _same_place_warning(questions):
+def _same_place_warning(questions: List[typed.Question]):
     """A warning when the quiz has SAME_PLACE_MIN or more multiple-choice questions and the
     right option of every one sits in the same place; else None."""
     places = [place for q in questions if q["type"] == "multiple_choice"
@@ -848,7 +853,7 @@ def _check_probes(items, probes, problems):
         problems.append("placement needs one question per probe concept: " + "; ".join(detail))
 
 
-def _check_repeats(questions, found):
+def _check_repeats(questions: List[typed.Question], found):
     """Every question of a quiz is a different one: the same question twice (the same prompt
     with the same options and figure, as question_fingerprints reads them, however its
     accepted answers are spelled) measures one thing twice, and on a test-out it counts
@@ -856,7 +861,7 @@ def _check_repeats(questions, found):
     well share their numbers. Letter case counts here: a symbol's case can be the whole
     difference between two questions (f and F, g and G, v and V), and "word for word" must
     be true of what is refused."""
-    first = {}
+    first: Dict[str, str] = {}
     for question, mark in zip(questions, question_fingerprints(questions, keep_case=True)):
         if mark in first:
             found.append("%s repeats %s word for word: every question of a quiz must be a different "

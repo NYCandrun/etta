@@ -77,69 +77,45 @@ same name ending in .md. _save_files writes both, whole, in three places: `recor
 (through _grade_and_save, or _record_placement for a placement check), `amend`
 (through _grade_and_save) and _relabel. Outside this module, transfer.py writes the
 records an import brings, and the sync modules copy record files as they are. The
-file is JSON with sorted keys. Its fields, with who sets each:
+file is JSON with sorted keys.
 
-  "quiz_id", "kind",      `record`, from the quiz in progress, where `new` set them.
-  "concept", "title"      "concept" is None for a placement check and for a sheet.
-  "date"                  `record`: the learner's local day the quiz was recorded. An
-                          amendment keeps it, and grades as of that day.
-  "created_at",           the times of `new` and of `record` (ISO, UTC).
-  "recorded_at"
-  "hash"                  quizschema.content_hash of the questions, from `new`.
-  "felt"                  None, "ok" or "hard": how the learner said the quiz felt.
-  "questions"             the canonical questions with their answer key (quizschema),
-                          and "figure" on each one that was drawn.
-  "answers"               {question id: the learner's answer as text}, from `submit`.
-  "results"               one per question, in question order: "verdict", "score",
-                          "feedback", "pattern", "note", "overridden", and "set_aside"
-                          or "not_transfer" when so marked (grading.apply_judgment),
-                          with "id", "learner_answer" and "correct_answer" (_results).
-                          Changed in place by _amend_results, _lower_result and _relabel.
-  "concepts"              a sheet only: the planned concept ids.
-  "score", "passed"       _set_score, at `record` and again at each correction:
-                          {"correct", "total", "percent"} and, when a written answer
-                          earned part of its credit, "partial_credit". On a sheet
-                          "passed" holds the whole sheet against the passing score and
+Its fields are declared in typed.py: QuizRecord, with a note on each field of what sets
+it, and Question, Result, Score and LogEntry for what it holds. The tests hold those
+classes to every record the engine writes. A QuizRecord is the whole record. While
+`record` builds it, it is a typed.QuizBeingGraded, which may still lack its score, its
+pass, its log and its review; _whole marks where it has them all. A helper that both
+`record` and `amend` call takes either (typed.EitherQuiz). What a list of fields cannot say:
+
+  "date"                  An amendment keeps it, and grades as of that day.
+  "results"               Changed in place by _amend_results, _lower_result and _relabel.
+  "score", "passed"       Set by _set_score, at `record` and again at each correction. On a
+                          sheet "passed" holds the whole sheet against the passing score and
                           decides nothing: a topic's outcome is _passed_on, which every
                           account of the quiz asks (the row's `recent` entry, the reply
                           and its `say`, `quiz review` and the report, through _shares).
-  "before", "after",      the concept's whole row before the quiz (`record`) and after
-  "quality"               it (_grade_and_save), and the schedule's quality
-                          (_update_concept). Each correction grades again from "before".
+  "before", "after",      The concept's whole row before the quiz (`record`) and after it
+  "quality"               (_grade_and_save), and the schedule's quality (_update_concept).
+                          Each correction grades again from "before".
                           A correction writes three things in it: its "mistakes", which
                           become the row's mistakes without the quiz as they then stand
                           (_restore), so that "before" and "after" stay a pair; a
                           placement that was taken back since, which is taken off it too
                           (_restore); and, for a test-out that left the row untouched,
                           the whole row as it then stands (_restore_mistakes). A relabel
-                          writes neither copy. Not on a placement check.
-  "per_concept"           a sheet only: {concept id: {"before", "quality", "after"}},
-                          the same three for each planned concept (_part picks the place).
-  "seeded"                the concepts this quiz placed as known but unverified
-                          (_grade_and_save, placement.mark): the concepts a passed test-out
-                          vouched for. A list on every quiz that counted, empty on all
+                          writes neither copy. On a sheet the same three are kept for each
+                          planned concept under "per_concept" (_part picks the place).
+  "seeded"                The concepts a passed test-out vouched for (_grade_and_save,
+                          placement.mark). A list on every quiz that counted, empty on all
                           the others.
-  "credited",             on a passed test-out that placed something (_credit): how
-  "subject_credit",       many concepts, {"n", "by_domain"}; on a subject's capstone,
-  "left_for_later"        the subject, and what waits for a later subject, {"ids",
-                          "titles", "waits_for"}.
-                          _take_back_placements removes these four, and "quality", when
-                          a correction turns the pass into a fail.
-  "tagged"                {concept id: {"before", "after"}}: the kept mistakes of each
-                          other concept a capstone test-out's question named, before
-                          and after the quiz (_keep_tagged_mistakes, at every grading).
-  "xp", "badges"          the grants and the badge ids this quiz earned; each grading
-                          adds to them and none is removed.
-  "review"                the learner-facing entry for each question (_review), made
-                          again at every write.
-  "amended"               {question id: {"basis", "at", "was": {"verdict", "score"}}},
-                          one entry for each corrected question (_amend_results).
-  "relabeled"             {question id: {"at", "was": {"pattern", "note"}, "reason"}}
-                          (_relabel).
-  "log"                   what the tutor sent, in order: the judgments of `record`, then
-                          the changes of each correction and relabel. Written and read by
-                          quizlog alone (its docstring gives the shape). Every record
-                          has one; `amend` refuses a record whose log is gone.
+  "credited",             _take_back_placements removes these three, with "seeded" and
+  "subject_credit",       "quality", when a correction turns the pass into a fail.
+  "left_for_later"
+  "tagged"                Written again at every grading (_keep_tagged_mistakes).
+  "xp", "badges"          Each grading adds to them and none is removed.
+  "review"                Made again at every write (_review).
+  "log"                   Written and read by quizlog alone (its docstring gives the
+                          rules). Every record has one; `amend` refuses a record whose log
+                          is gone.
 
 Who reads it:
 
@@ -168,22 +144,12 @@ state. This module chooses the type and the payload. Inside a replay store.commi
 "replayed_from" and "replayed_quiz" to the payload.
 
 quiz_record, testout_failed (a test-out that was not passed) and quiz_amend carry the
-payload _graded_payload builds:
-
-  "quiz_id", "kind", "concept"
-  "n_correct", "total", "percent"    the score, after this grading
-  "quality"                          the schedule's quality; on a sheet {concept id: quality}
-  "questions"                        [{"id", "verdict", "pattern", "set_aside",
-                                     "not_transfer"}], empty values left out
-  "concepts"                         a sheet only: the concepts graded (for a quiz_amend,
-                                     only those whose questions changed)
-  "amended"                          quiz_amend only: {question id: {"basis", "was"}} for
-                                     EVERY question amended on the quiz so far, not only
-                                     those of this correction
-
-quiz_relabel carries the payload _relabel builds: "quiz_id", "kind", "concept" and
-"relabeled": [{"id", "was": the old pattern, "now": the new one, "reason"}], for the
-questions of this relabel only.
+payload _graded_payload builds, and quiz_relabel the payload _relabel builds. Their fields
+are declared in typed.py (GradedPayload, RelabelPayload; QuizNewPayload, QuizSavePayload
+and QuizSubmitPayload for the events before them; QuizDroppedPayload for the quiz_discard
+or quiz_expired of a quiz that is not recorded). Two things to know when reading one: a
+quiz_amend's "amended" names EVERY question amended on the quiz so far, not only those of
+this correction, while a quiz_relabel's "relabeled" names the questions of this relabel only.
 
 Both events of a change also carry the two fields quizlog.event_fields gives: "log_n",
 the number of the log entry the event committed, and "changes", that entry's changes as
@@ -221,11 +187,12 @@ import copy
 import json
 import math
 import re
+from typing import Dict, List, Optional, Tuple, Union, cast
 
-from . import chart, clock
+from . import chart, clock, curriculum
 from . import constants as C
 from . import gamify, grading, mastery, placement, projects, quizlog, quizschema, requestlist, session, shape, sm2
-from . import store
+from . import store, typed
 from .errors import EttaError
 
 FELT = (None, "ok", "hard")
@@ -334,7 +301,8 @@ def plan(home, state, cur, kind, now):
     "total", "min", "max"}, "dirty", "removed"}.
     """
     if kind not in SHEET_KINDS:
-        raise EttaError("E_BAD_KIND", "Only %s sheets are planned, not %r." % (" and ".join(SHEET_KINDS), kind),
+        raise EttaError("E_BAD_KIND", "Only %s sheets are planned, not %s."
+                        % (" and ".join(SHEET_KINDS), _as_sent(kind)),
                         "quiz plan --kind mixed, or quiz plan --kind milestone.")
     today = clock.today(state.get("settings"), now)
     old = _live_or_expired(home, now)
@@ -485,7 +453,7 @@ def new(home, state, cur, concept, kind, raw, now, accept_warnings=True):
     and store the quiz; commit.
     """
     if kind not in C.QUIZ_KINDS:
-        raise EttaError("E_BAD_KIND", "Unknown quiz kind %r." % (kind,),
+        raise EttaError("E_BAD_KIND", "Unknown quiz kind %s." % _as_sent(kind),
                         "Use one of: %s." % ", ".join(C.QUIZ_KINDS))
     today = clock.today(state.get("settings"), now)
     old = _live_or_expired(home, now)
@@ -577,7 +545,7 @@ def new(home, state, cur, concept, kind, raw, now, accept_warnings=True):
     return out
 
 
-def _capstone_testout_warnings(cur, capstone, questions):
+def _capstone_testout_warnings(cur, capstone, questions: List[typed.Question]):
     """Warnings for a test-out on a subject's capstone, whose pass places the whole subject:
     fewer than the kind's full number of questions, then what _coverage_warnings finds."""
     warnings = []
@@ -608,7 +576,7 @@ def how_to_answer(types, quiz_style=None):
             "blank, but a blank counts as wrong." % (start, forms))
 
 
-def _coverage_warnings(cur, capstone, questions):
+def _coverage_warnings(cur, capstone, questions: List[typed.Question]):
     """Warnings, never a refusal, for a test-out on a subject's capstone that cannot be seen
     to be a fair test of the subject: questions that name no concept (a miss on one is kept
     nowhere, and the spread cannot be checked), or named concepts that sit in fewer than
@@ -665,16 +633,16 @@ def _refuse_unless_allowed(state, cur, concept, kind, today):
             raise EttaError("E_ALREADY_ATTEMPTED",
                             "%s has already been quizzed, so there is nothing to test out of." % title,
                             "Use --kind standard (or review).")
-        # One rule with the plan (session.testout_reopens): a day at the least, and longer
-        # after each test-out that was not passed, so a subject cannot be guessed at daily.
-        opens = session.testout_reopens(state, cur, concept, today)
-        fix = "Learn it with a lesson, or test out %s with fresh questions." % (
-            _when(opens, today) if opens else "tomorrow")
-        if session.counted_today(row, session.TESTOUT_KIND, today) >= C.TESTOUTS_PER_DAY:
-            raise EttaError("E_TESTOUT_LIMIT",
-                            "%s was already tested out of today (%d a day)." % (title, C.TESTOUTS_PER_DAY),
-                            fix)
+        # One rule with the plan and with what the reply to a test-out promises
+        # (session.testout_waits): a day at the least, and longer after each test-out that
+        # was not passed, so a subject cannot be guessed at daily.
+        opens = session.testout_waits(state, cur, concept, today)
         if opens:
+            fix = "Learn it with a lesson, or test out %s with fresh questions." % _when(opens, today)
+            if session.counted_today(row, session.TESTOUT_KIND, today) >= C.TESTOUTS_PER_DAY:
+                raise EttaError("E_TESTOUT_LIMIT",
+                                "%s was already tested out of today (%d a day)." % (title, C.TESTOUTS_PER_DAY),
+                                fix)
             waits = [str(days) for days in C.TESTOUT_WAIT_DAYS]
             raise EttaError("E_TESTOUT_LIMIT",
                             "%s was last tested out of on %s without a pass, and its next test-out opens %s "
@@ -728,8 +696,9 @@ def _refuse_stale(home, state, concepts, digest, title, questions=(), today=None
 
     Earlier means, for each of these concepts: the recorded quizzes in its `quiz_ids` (the
     last QUIZ_IDS_KEPT that touched it: standard, review, retry, check and test-out quizzes,
-    and mixed and milestone shares), its last test-out, and, since there is no daily limit
-    on quizzes, every quiz on it recorded on the learner's local `today`. A row saved
+    and mixed and milestone shares), its last test-out, the test-outs too short to count
+    that its row keeps (`short_testouts`), and, since there is no daily limit on quizzes,
+    every quiz on it recorded on the learner's local `today`. A row saved
     before `quiz_ids` was kept is read from its last quiz and last test-out, as before.
     A quiz filed under another concept, or under none, is earlier for a concept too in
     the questions it asked about it (their "concept_id"): the placement check's question
@@ -753,10 +722,10 @@ def _refuse_stale(home, state, concepts, digest, title, questions=(), today=None
         ids.extend((quiz_id, False) for quiz_id in _placement_quiz_ids(home, state))
     exact, loose, unread = {}, {}, []
     for old in _earlier_quizzes(home, ids, wanted, unread, by_question):
-        source = _quiz_name(old)
+        source = curriculum.the(_quiz_name(old))
         if old.get("hash") is not None and old.get("hash") == digest:
             raise EttaError("E_STALE_QUIZ",
-                            "These are the same questions as the %s." % source,
+                            "These are the same questions as %s." % source,
                             "Write fresh questions: the review of that quiz showed the learner those answers.")
         earlier = [q for q in old.get("questions") or [] if isinstance(q, dict)]
         for mark in quizschema.question_fingerprints(earlier):
@@ -770,11 +739,11 @@ def _refuse_stale(home, state, concepts, digest, title, questions=(), today=None
     for q, mark, near in zip(questions, quizschema.question_fingerprints(questions),
                              quizschema.loose_fingerprints(questions)):
         if mark in exact:
-            found.append("%s repeats a question word for word from the %s." % (q["id"], exact[mark]))
+            found.append("%s repeats a question word for word from %s." % (q["id"], exact[mark]))
         elif near and near in loose:
             # What matched, not what the author did: another problem with the same numbers
             # and the same answer is matched as well as a reworded copy.
-            found.append("%s has the same numbers or options and the same answer as a question from the %s: "
+            found.append("%s has the same numbers or options and the same answer as a question from %s: "
                          "change the numbers; a new setting alone is not enough." % (q["id"], loose[near]))
     if found:
         raise EttaError("E_STALE_QUIZ", " ".join(found),
@@ -802,14 +771,17 @@ def _unread_warning(quiz_ids):
 def _row_quiz_ids(state, concepts):
     """The quizzes these concepts' rows remember, as (quiz id, True) pairs: each row's
     `quiz_ids` (or, on a row from before that list was kept, its last quiz), then its last
-    test-out. True says the quiz is known to be about the concept. An id may be listed
-    twice, and may be None."""
+    test-out, then the test-outs too short to count that it keeps (`short_testouts`, which
+    a row has only once such a test-out was sat: _note_testout_sat). True says the quiz is
+    known to be about the concept. An id may be listed twice, and may be None."""
     ids = []
     for cid in concepts:
         row = store.row(state, cid)
         kept = row.get("quiz_ids")
         recorded = list(kept) if isinstance(kept, list) else [row.get("last_quiz")]
-        ids.extend((quiz_id, True) for quiz_id in recorded + [row.get("last_testout")])
+        short = row.get("short_testouts")
+        recorded += [row.get("last_testout")] + (list(short) if isinstance(short, list) else [])
+        ids.extend((quiz_id, True) for quiz_id in recorded)
     return ids
 
 
@@ -856,9 +828,10 @@ def _placement_quiz_ids(home, state):
     return [quiz_id for quiz_id in store.quiz_ids_on(home, day) if "-placement" in quiz_id]
 
 
-def _quiz_name(record):
+def _quiz_name(record: Union[typed.QuizRecord, typed.PartialRecord]):
     """A recorded quiz as a message names it: "Distance and Midpoint quiz of 2027-01-05",
-    "Distance and Midpoint test-out of ...", "Mixed review of ..."."""
+    "Distance and Midpoint test-out of ...", "Mixed review of ...". The record may be one
+    that _earlier_quizzes cut down to some of its questions."""
     title = record.get("title") or "earlier"
     kind = record.get("kind")
     if kind == "testout":
@@ -879,7 +852,7 @@ def _phase_lookup(cur, concept):
     return phase_of
 
 
-def _draw_figures(home, questions, quiz_id):
+def _draw_figures(home, questions: List[typed.Question], quiz_id):
     """Draw each question's chart to charts/<quiz_id>-<qid>.svg; the question gains
     "figure": {"path", "table"}. Returns the files written."""
     written = []
@@ -964,8 +937,9 @@ def status(home, state, now):
     return out
 
 
-def _saved_answers(pending):
-    """The answers `save` kept for a quiz not yet submitted ({question id: text})."""
+def _saved_answers(pending: Union[typed.PendingQuiz, typed.DamagedQuiz]):
+    """The answers `save` kept for a quiz not yet submitted ({question id: text}). There are
+    none for the stand-in of a damaged file (DAMAGED_OLD), which _expired_notice asks about too."""
     saved = pending.get("saved_answers")
     return dict(saved) if isinstance(saved, dict) else {}
 
@@ -1003,7 +977,7 @@ DAMAGED = {"pending": True, "damaged": True, "quiz_id": None, "phase": "damaged"
                          "clears it).")}
 
 
-def _in_record(home, state, pending):
+def _in_record(home, state, pending: typed.PendingQuiz):
     """True when this quiz is already in the learner's record (what is left is a stray copy)."""
     if not _recorded(home, pending["quiz_id"]):
         return False
@@ -1036,7 +1010,7 @@ def _damaged(home):
                 and (not pending.get("concept") or "title" in pending))
 
 
-def _pending(home):
+def _pending(home) -> Optional[typed.PendingQuiz]:
     """The quiz in progress, or None. A stored plan, or a part 1 closed marker, is not a quiz."""
     pending = store.read_pending(home)
     if pending is None or not pending.get("sealed"):
@@ -1058,7 +1032,7 @@ def _live_or_expired(home, now):
     return old
 
 
-def _open(home, now):
+def _open(home, now) -> typed.PendingQuiz:
     """The quiz in progress, for a command that needs one. Refused: a damaged file
     (E_PENDING_CORRUPT), no quiz (E_NO_PENDING_QUIZ), one left too long (E_QUIZ_EXPIRED)."""
     if _damaged(home):
@@ -1077,7 +1051,7 @@ def _open(home, now):
     return pending
 
 
-def _submitted(home, now):
+def _submitted(home, now) -> typed.PendingQuiz:
     """The quiz in progress once its answers are in: _open, then E_NOT_SUBMITTED."""
     pending = _open(home, now)
     if pending.get("answers") is None:
@@ -1108,10 +1082,10 @@ def _expired_notice(old):
 DAMAGED_WARNING = ("the quiz in progress could not be read (its file was damaged) and was replaced; "
                    "its questions and any answers are lost, so tell the learner")
 # The stand-in for a damaged pending file that a new quiz or plan replaces.
-DAMAGED_OLD = {"quiz_id": None, "kind": None, "concept": None, "damaged": True}
+DAMAGED_OLD: typed.DamagedQuiz = {"quiz_id": None, "kind": None, "concept": None, "damaged": True}
 
 
-def _log_dropped(home, state, pending, event_type, now):
+def _log_dropped(home: str, state, pending, event_type, now):
     """A quiz that will not be recorded (discarded, or expired and replaced): its figures
     are deleted, and so is its file unless something new is about to replace it.
     Returns the commit's {"dirty", "removed"}.
@@ -1126,13 +1100,14 @@ def _log_dropped(home, state, pending, event_type, now):
             store.remove_file(home, figure["path"], state)
     if event_type == "quiz_discard":
         store.clear_pending(home, state)
-    payload = {"quiz_id": pending["quiz_id"], "kind": pending["kind"], "concept": pending.get("concept")}
+    payload: typed.QuizDroppedPayload = {"quiz_id": pending["quiz_id"], "kind": pending["kind"],
+                                         "concept": pending.get("concept")}
     if pending.get("damaged"):
         payload["damaged"] = True
     return store.commit(home, state, event_type, payload, now)
 
 
-def _expired(pending, now):
+def _expired(pending: typed.PendingQuiz, now):
     """True once a quiz still waiting for answers has sat untouched for the TTL.
 
     A quiz whose answers are in never expires: they were all given in one sitting, so
@@ -1146,7 +1121,7 @@ def _expired(pending, now):
     return hours is None or hours >= C.PENDING_QUIZ_TTL_HOURS
 
 
-def _age_hours(pending, now):
+def _age_hours(pending: typed.PendingQuiz, now):
     """Hours since the quiz was started, to one decimal place; None when its start time
     cannot be read."""
     hours = _hours_since(pending.get("created_at"), now)
@@ -1186,9 +1161,7 @@ def save(home, state, answers, now):
                         "quiz submit with a file replaces the answers; otherwise judge them and call "
                         "quiz record.")
     public = pending["public"]
-    if isinstance(answers, dict) and isinstance(answers.get("answers"), dict):
-        answers = answers["answers"]
-    given = _by_question(answers, public, "answers")
+    given = _by_question(_answers_given(answers), public, "answers")
     kept = _saved_answers(pending)
     added = []
     for q in public:
@@ -1246,31 +1219,88 @@ def judging(home, state, now):
     return _judging_lists(pending, questions, _checked_now(pending, questions))
 
 
-def _checked_now(pending, questions):
+def _checked_now(pending: typed.PendingQuiz,
+                 questions: List[typed.Question]) -> Dict[str, Optional[typed.KeyedResult]]:
     """The key's verdict on every submitted answer, worked out now.
 
     `submit` seals its verdicts into the quiz in progress, and a quiz can wait there for any
     length of time. The checker those verdicts came from may since have been corrected (it
     once credited "5 mW" for the option "5 MW", and a blank for the key "="), so `record` and
     the lists `quiz submit` shows again never read a verdict from the file: they check the
-    answers again. For answers submitted by this engine the two are the same."""
-    return {q["id"]: grading.grade_objective(q, pending["answers"][q["id"]]) for q in questions}
+    answers again. For answers submitted by this engine the two are the same. (A quiz that
+    was recorded once and is recorded again by a replay is another matter: what the key
+    credited then stays credited, _as_first_credited.)"""
+    return {q["id"]: grading.grade_objective(q, _given(pending)[q["id"]]) for q in questions}
 
 
-def _credited_then(pending):
+def _as_first_credited(checked: Dict[str, Optional[typed.KeyedResult]],
+                       key_credited) -> Dict[str, Optional[typed.KeyedResult]]:
+    """`checked` (_checked_now) with the answers named in `key_credited` credited.
+
+    For a quiz a replay records again. The key credited those answers when the quiz was
+    first recorded, nothing was sent for them, and the checker has been made stricter
+    since (quizlog.first_judgments finds them in the record's log). The learner was given
+    that result, and no tutor is there to be asked for a verdict, so they count as they
+    did then and the sitting keeps its score. Never a blank, and never a written answer."""
+    out = dict(checked)
+    for qid in key_credited:
+        keyed = out.get(qid)
+        if keyed is not None and keyed["verdict"] != "correct" and keyed["learner_answer"] != grading.BLANK:
+            out[qid] = grading.credited(keyed)
+    return out
+
+
+def _given(pending: typed.PendingQuiz) -> Dict[str, str]:
+    """The answers of a quiz in progress that has been submitted, {question id: the answer
+    as text}. They are None until `quiz submit`, and nothing is checked here: the functions
+    that call this are reached only after it (_submitted)."""
+    return cast(Dict[str, str], pending["answers"])
+
+
+def _credited_then(pending: typed.PendingQuiz):
     """Ids of the answers the checker credited when they were submitted, as the quiz in
     progress has them sealed (`record` compares them with what the checker says now)."""
     sealed = store.unseal(pending["objective"])
     return [qid for qid, keyed in sealed.items() if isinstance(keyed, dict) and keyed.get("verdict") == "correct"]
 
 
-def _answers(obj, questions, blank_rest, saved=None):
-    """{question id: answer text} for every question, from an answers file laid over the
-    answers saved earlier (`saved`)."""
-    if isinstance(obj, dict) and isinstance(obj.get("answers"), dict):
-        obj = obj["answers"]
+def _answers_given(obj):
+    """What an answers file holds, for `save` and `submit` alike: the object under "answers"
+    in {"answers": {"q1": ..., "q2": ...}}, or the file itself in its bare form {"q1": ...,
+    "q2": ...}.
+
+    Refused (E_BAD_FILE) in a file that is new: an "answers" that is not an object, which
+    was refused as a question named "answers" that the quiz does not have, and anything
+    beside "answers", which was dropped without a word (an answer written beside the map it
+    belongs in became a blank). A replay sends what an engine already took, and it is read
+    as it was read then."""
+    if not isinstance(obj, dict) or "answers" not in obj:
+        return obj
+    inner = obj["answers"]
+    if store.replaying():
+        return inner if isinstance(inner, dict) else obj
+    if not isinstance(inner, dict):
+        raise EttaError("E_BAD_FILE",
+                        'The answers file holds "answers": %s, which is not a JSON object keyed by '
+                        "question id." % _as_sent(inner, 120),
+                        'Write {"answers": {"q1": ..., "q2": ...}}, or the bare {"q1": ..., "q2": ...}, '
+                        "and run the command again. Nothing was changed.")
+    beside = ['"%s"' % key for key in obj if key != "answers"]
+    if beside:
+        raise EttaError("E_BAD_FILE",
+                        'The answers file holds "answers" and, beside it, %s: beside "answers" nothing '
+                        "is read, so %s would be dropped." % (_names(beside), _names(beside)),
+                        'Put every answer inside "answers", and remove a key that is not a question '
+                        'id; or write the bare {"q1": ..., "q2": ...} with no "answers" key. Then run '
+                        "the command again. Nothing was changed.")
+    return inner
+
+
+def _answers(obj, questions: List[typed.Question], blank_rest, saved=None):
+    """{question id: answer text} for every question, from an answers file (_answers_given)
+    laid over the answers saved earlier (`saved`)."""
     given = dict(saved or {})
-    given.update(_by_question(obj, questions, "answers"))
+    given.update(_by_question(_answers_given(obj), questions, "answers"))
     missing = [q["id"] for q in questions if q["id"] not in given]
     if missing and not blank_rest:
         raise EttaError("E_INCOMPLETE", "No answer for: %s." % ", ".join(missing),
@@ -1301,13 +1331,18 @@ def _answer_text(qid, value):
     return text
 
 
-def _by_question(mapping, questions, what):
-    """`mapping` re-keyed by canonical question id ("Q3" and "3" both mean "q3")."""
+def _by_question(mapping, questions: Union[List[typed.Question], List[typed.PublicQuestion]], what):
+    """`mapping` re-keyed by canonical question id ("Q3" and "3" both mean "q3"). Of the
+    questions only the ids are read, so they may be the whole ones or the ones the learner
+    sees: `save`, which never opens the key, has only those."""
     if not isinstance(mapping, dict):
         raise EttaError("E_BAD_FILE", "The %s must be a JSON object keyed by question id." % what,
                         'For example {"q1": ..., "q2": ...}.')
     known = set(q["id"] for q in questions)
-    out, written, unknown, twice = {}, {}, [], []
+    out: Dict[str, object] = {}         # {question id: its entry, whatever the file held}
+    written: Dict[str, str] = {}        # {question id: the key as the file spelled it}
+    unknown: List[str] = []
+    twice: List[str] = []
     for key, value in mapping.items():
         qid = str(key).strip().lower()
         if qid.isascii() and qid.isdigit():     # "3" and "03"; not other digit characters
@@ -1331,18 +1366,19 @@ def _by_question(mapping, questions, what):
     return out
 
 
-def _judging_lists(pending, questions, objective):
+def _judging_lists(pending: typed.PendingQuiz, questions: List[typed.Question],
+                   objective: Dict[str, Optional[typed.KeyedResult]]):
     """Sort the submitted answers into what the tutor must do with each."""
     auto_correct, blank, to_verify, to_judge = [], [], [], []
     for q in questions:
         qid = q["id"]
         keyed = objective[qid]
-        answer = pending["answers"][qid]
+        answer = _given(pending)[qid]
         if not answer:
             blank.append(qid)                    # wrong, and nothing to verify or diagnose
         elif keyed is None or keyed["verdict"] == "uncertain":
-            item = {"id": qid, "type": q["type"], "concept_id": q.get("concept_id"),
-                    "prompt": q["prompt"], "learner_answer": answer}
+            item: Dict[str, object] = {"id": qid, "type": q["type"], "concept_id": q.get("concept_id"),
+                                       "prompt": q["prompt"], "learner_answer": answer}
             if keyed is None:
                 item["rubric"] = q["rubric"]
             else:
@@ -1374,24 +1410,31 @@ def _judging_lists(pending, questions, objective):
 
 # --- record ----------------------------------------------------------------------------
 
-def record(home, state, cur, judgments, felt, now):
+def record(home: str, state, cur, judgments, felt, now):
     """Grade the submitted quiz for good and save everything it changes, in one commit."""
     pending = _submitted(home, now)
-    judgments, felt = _judgments(judgments, felt)
-    questions = store.unseal(pending["sealed"])
-    today = clock.today(state.get("settings"), now)
     # Judgments being replayed were accepted when they were first sent, perhaps by an engine
     # that did not yet refuse what it does not read: they are taken as they were then.
     fresh = not store.replaying()
     if fresh:
+        _refuse_two_forms(judgments)
+    # Named by a replay alone, beside the judgments: the answers the key credited when the
+    # quiz was first recorded and the checker no longer does.
+    key_credited = [] if fresh else quizlog.key_credited(judgments)
+    judgments, felt = _judgments(judgments, felt)
+    questions = store.unseal(pending["sealed"])
+    today = clock.today(state.get("settings"), now)
+    if fresh:
         _refuse_unread_keys(_by_question(judgments, questions, "judgments"))
-    quiz = {
+    checked = _as_first_credited(_checked_now(pending, questions), key_credited)
+    # Not yet a whole record: the score, the pass, the log and the review follow (_whole).
+    quiz: typed.QuizBeingGraded = {
         "quiz_id": pending["quiz_id"], "kind": pending["kind"], "concept": pending["concept"],
         "title": pending["title"], "date": today.isoformat(),
         "created_at": pending["created_at"], "recorded_at": clock.iso(now),
         "hash": pending["hash"], "felt": felt, "questions": questions,
-        "answers": pending["answers"],
-        "results": _results(questions, pending["answers"], _checked_now(pending, questions),
+        "answers": _given(pending),
+        "results": _results(questions, _given(pending), checked,
                             judgments, credited_then=_credited_then(pending)),
     }
     if pending.get("concepts"):
@@ -1400,6 +1443,8 @@ def record(home, state, cur, judgments, felt, now):
         # After _results: a free response whose judgment is a bare number is first asked for
         # its score (E_MISSING_JUDGMENT).
         _refuse_unread_judgments(_by_question(judgments, questions, "judgments"))
+        _refuse_unmeant_judgments(questions, checked, _by_question(judgments, questions, "judgments"),
+                                  quiz["results"])
     _refuse_empty(quiz, "E_BAD_JUDGMENT")
     _set_score(quiz)
     # The judgments as they were sent, kept with the first results they gave.
@@ -1432,9 +1477,35 @@ def record(home, state, cur, judgments, felt, now):
     return out
 
 
+def _refuse_two_forms(obj):
+    """Refuse (E_BAD_JUDGMENT) a judgments file that is in neither of its two forms
+    (_judgments): one whose "judgments" is not an object, which would be read as no
+    judgments at all, and one that holds anything but "felt" beside "judgments", which
+    would be dropped without a word (a key correction written beside the map it belongs
+    in). `obj` is the file as it was read; a file with no "judgments" key is the bare form."""
+    if not isinstance(obj, dict) or "judgments" not in obj:
+        return
+    if not isinstance(obj["judgments"], dict):
+        raise EttaError("E_BAD_JUDGMENT",
+                        'The judgments file holds "judgments": %s, which is not a JSON object keyed by '
+                        "question id." % _as_sent(obj["judgments"], 120),
+                        'Write {"judgments": {"q1": {...}, "q2": {...}}}, or the bare {"q1": {...}, "q2": '
+                        "{...}}; when nothing needs judging, call quiz record with no file. Nothing was "
+                        "recorded.")
+    beside = ['"%s"' % key for key in obj if key not in ("judgments", "felt")]
+    if beside:
+        raise EttaError("E_BAD_JUDGMENT",
+                        'The judgments file holds "judgments" and, beside it, %s: beside "judgments" only '
+                        '"felt" is read, so %s would be dropped.' % (_names(beside), _names(beside)),
+                        'Put every question\'s judgment inside "judgments", and remove a key that is '
+                        'not a question id; or write the bare {"q1": {...}, "q2": {...}} with no '
+                        '"judgments" key. Then call quiz record again. Nothing was recorded.')
+
+
 def _judgments(obj, felt):
     """(judgments by question, felt) from a judgments file: {"judgments": {...}, "felt": ...}
-    or the bare {question id: judgment} object. The `felt` argument wins over the file's."""
+    or the bare {question id: judgment} object. The `felt` argument wins over the file's.
+    A file that is new has been held to those two forms (_refuse_two_forms)."""
     obj = dict(obj) if isinstance(obj, dict) else ({} if obj is None else obj)
     if isinstance(obj, dict):
         from_file = obj.pop("felt", None)     # always taken out: it is not a question id
@@ -1442,7 +1513,7 @@ def _judgments(obj, felt):
         if "judgments" in obj:
             obj = obj["judgments"] or {}
     if felt not in FELT:
-        raise EttaError("E_BAD_FELT", "felt must be \"hard\" or \"ok\", not %r." % (felt,),
+        raise EttaError("E_BAD_FELT", "felt must be \"hard\" or \"ok\", not %s." % _as_sent(felt),
                         "Leave it out unless the learner said how the quiz felt.")
     return obj, felt
 
@@ -1470,12 +1541,133 @@ def _refuse_unread_judgments(judged):
     for qid, judgment in judged.items():
         if judgment is not None and not isinstance(judgment, dict):
             raise EttaError("E_BAD_JUDGMENT",
-                            "%s: a judgment is a JSON object, not %s." % (qid, _clip(json.dumps(judgment), 80)),
+                            "%s: a judgment is a JSON object, not %s." % (qid, _as_sent(judgment)),
                             'Write it as {"%s": {"error_pattern": "...", "note": "..."}}, with the keys '
                             "that apply, and call quiz record again. Nothing was recorded." % qid)
 
 
-def _results(questions, answers, objective, judgments, credited_then=()):
+# The keys of a judgment or a change whose value is one of a few words, and those words.
+_SAYS_A_VERDICT = ("verdict", "override")
+_VERDICTS = ("correct", "incorrect")
+_TEXT_KEYS = ("feedback", "error_pattern", "note")
+
+
+def _refuse_unmeant_judgments(questions: List[typed.Question], keyed: Dict[str, Optional[typed.KeyedResult]],
+                              judged, results: List[typed.Result]) -> None:
+    """Refuse (E_BAD_JUDGMENT) a judgment that grading reads as something other than it
+    says, where until now nothing was said: the answer was recorded as the key had it, and
+    the tutor's correction was lost.
+
+    - A value that is not one grading reads: a "verdict" or an "override" in other words
+      than "correct" and "incorrect" ("Correct", true), a "basis" that is none of
+      grading.OVERRIDE_BASES, a "score" that is no number from 0 to 1, a "feedback", an
+      "error_pattern" or a "note" that is not text. null is nothing said, as a null judgment is.
+    - Two verdicts in one judgment: "verdict", "override" and what a "score" counts as
+      (_said) must agree. A written answer may carry an override, a basis and a score that
+      agree: grading's own advice for a wrong key asks for that.
+    - A "score" on an answer that is not scored (the key decided it, or it was left blank)
+      that says otherwise than the result.
+    - A "basis" with no "override" where the key gave a verdict: it is the basis of nothing.
+      One beside "set_aside" is let through: that judgment did what it says.
+
+    `keyed` is what the key says of each answer (None for a written answer that was
+    given), `judged` {question id: judgment} and `results` the final results, which exist
+    by now: whatever grading.apply_judgment refuses itself was refused first, in its own
+    words. The checks are here and not there because quizlog.first_judgments runs
+    apply_judgment again on the judgments a record keeps, and a judgment an older engine
+    took must still give its first result."""
+    final = {result["id"]: result for result in results}
+    for q in questions:
+        qid = q["id"]
+        judgment = judged.get(qid)
+        if not isinstance(judgment, dict):
+            continue
+        _refuse_unread_values(qid, judgment)
+        said = _said(judgment)
+        if len({verdict for _words, verdict in said}) > 1:
+            raise EttaError("E_BAD_JUDGMENT",
+                            "%s: its judgment says two things: %s." % (qid, ", and ".join(
+                                words for words, _verdict in said)),
+                            "Decide which is meant and send only what says it; for a written answer the "
+                            '"score" alone decides. Then call quiz record again. Nothing was recorded.')
+        key_said = keyed[qid]
+        if key_said is None or key_said["verdict"] not in _VERDICTS:
+            continue        # a written answer, or one the tutor decides: the judgment decided it
+        blank = key_said["learner_answer"] == grading.BLANK
+        stands = final[qid]["verdict"]
+        credit = ('To credit it write {"override": "correct", "basis": "key_error" or "equivalent_answer"}; '
+                  "if the answer is wrong, remove %s. Then call quiz record again. Nothing was recorded.")
+        leave_out = ('If the key was wrong, so that this answer should not have been credited, write '
+                     '"set_aside": "invalid" instead; otherwise remove %s. Then call quiz record again. '
+                     "Nothing was recorded.")
+        where = ("%s was left blank" if blank else "%s matched the answer key" if key_said["verdict"] == "correct"
+                 else "%s was marked incorrect by the answer key") % qid
+        for words, verdict in said:
+            if verdict != stands:           # only a "score" can still differ here
+                raise EttaError("E_BAD_JUDGMENT",
+                                "%s, and its judgment gives %s: %s, so it would stay %s."
+                                % (where, words, "there is nothing to credit" if blank
+                                   else "only a written answer is scored", stands),
+                                ('Remove "score" from this judgment and call quiz record again. Nothing was '
+                                 "recorded.") if blank
+                                else (leave_out if stands == "correct" else credit) % '"score"')
+        if (judgment.get("basis") is not None and judgment.get("override") is None
+                and judgment.get("set_aside") is None):
+            if key_said["verdict"] == "correct":
+                raise EttaError("E_BAD_JUDGMENT",
+                                '%s, and its judgment gives a "basis" with no "override": a basis is read '
+                                "only with an override." % where, leave_out % '"basis"')
+            raise EttaError("E_BAD_JUDGMENT",
+                            '%s, and its judgment gives a "basis" with no "override", so it would stay '
+                            "incorrect." % where,
+                            ('Remove "basis" from this judgment and call quiz record again. Nothing was '
+                             "recorded.") if blank else credit % '"basis"')
+
+
+def _refuse_unread_values(qid, judgment) -> None:
+    """Refuse (E_BAD_JUDGMENT) a judgment's value that grading does not read: see
+    _refuse_unmeant_judgments. A key that is not there, or holds null, says nothing."""
+    takes = None
+    for key in _SAYS_A_VERDICT + ("basis", "score") + _TEXT_KEYS:
+        value = judgment.get(key)
+        if value is None:
+            continue
+        if key in _SAYS_A_VERDICT and value not in _VERDICTS:
+            takes = '"correct" or "incorrect"'
+        elif key == "basis" and not (isinstance(value, str) and value in grading.OVERRIDE_BASES):
+            takes = " or ".join('"%s"' % basis for basis in grading.OVERRIDE_BASES)
+        elif key == "score" and not grading.usable_score(value):
+            takes = "a number from 0 to 1"
+        elif key in _TEXT_KEYS and not isinstance(value, str):
+            takes = "text"
+        if takes:
+            raise EttaError("E_BAD_JUDGMENT",
+                            '%s: "%s" takes only %s, not %s.' % (qid, key, takes, _as_sent(value)),
+                            "Write it in those exact words (lower case, in quotes), or leave it out, and "
+                            "call quiz record again. Nothing was recorded." if key in _SAYS_A_VERDICT + ("basis",)
+                            else "Correct it, or leave it out, and call quiz record again. Nothing was "
+                                 "recorded.")
+
+
+def _said(judgment):
+    """What a judgment, or a change of `quiz amend`, says the answer is: [(its words as they
+    were sent, "correct" or "incorrect")], from "verdict", "override" and "score" (a score
+    counts as right from FREE_RESPONSE_PASS, on the whole number). A value that says
+    neither is left out."""
+    said = [('"%s": "%s"' % (key, judgment[key]), judgment[key]) for key in _SAYS_A_VERDICT
+            if isinstance(judgment.get(key), str) and judgment[key] in _VERDICTS]
+    score = judgment.get("score")
+    if grading.usable_score(score):
+        verdict = "correct" if score >= C.FREE_RESPONSE_PASS else "incorrect"
+        words = '"score": %s, which counts as %s' % (json.dumps(score), verdict)
+        if len({v for _w, v in said} | {verdict}) > 1:
+            words += " (a written answer counts as right from %s)" % _decimal(C.FREE_RESPONSE_PASS)
+        said.append((words, verdict))
+    return said
+
+
+def _results(questions: List[typed.Question], answers: Dict[str, str],
+             objective: Dict[str, Optional[typed.KeyedResult]], judgments, credited_then=()) -> List[typed.Result]:
     """One final result per question, in question order: the key's verdict with the tutor's
     judgment merged in, plus what the learner wrote and what the key holds.
 
@@ -1490,18 +1682,21 @@ def _results(questions, answers, objective, judgments, credited_then=()):
     if problems:
         raise EttaError("E_MISSING_JUDGMENT", "; ".join(problems) + ".",
                         "Add these to the judgments file and call quiz record again.")
-    results = []
+    results: List[typed.Result] = []
     for q in questions:
         keyed = objective[q["id"]]          # None for a free response that was answered
-        result = grading.apply_judgment(q, keyed, judged.get(q["id"]))
-        result["id"] = q["id"]
-        result["learner_answer"] = keyed["learner_answer"] if keyed else answers[q["id"]]
-        result["correct_answer"] = keyed["correct_answer"] if keyed else None
+        graded = grading.apply_judgment(q, keyed, judged.get(q["id"]))
+        # The fields in the order they always had: the grading's, then these three.
+        result: typed.Result = {
+            **graded,
+            "id": q["id"],
+            "learner_answer": keyed["learner_answer"] if keyed else answers[q["id"]],
+            "correct_answer": keyed["correct_answer"] if keyed else None}
         results.append(result)
     return results
 
 
-def _unseen_problem(question, keyed, answer, judgment, credited_then):
+def _unseen_problem(question: typed.Question, keyed: Optional[typed.KeyedResult], answer, judgment, credited_then):
     """Why an answer the checker now marks wrong cannot be recorded yet, or None.
 
     Only for an answer that was credited when it was submitted and is marked wrong by the
@@ -1519,7 +1714,7 @@ def _unseen_problem(question, keyed, answer, judgment, credited_then):
             'give its "error_pattern", or override it with a basis if the answer is right' % question["id"])
 
 
-def _refuse_empty(quiz, code):
+def _refuse_empty(quiz: typed.EitherQuiz, code):
     """A quiz (or a sheet's share) whose every question was set aside leaves nothing to
     record; and a placement check has no earlier quiz to repeat or transfer to judge, and
     its credit is provisional, so a question with a wrong key is not left out of it either."""
@@ -1537,7 +1732,7 @@ def _refuse_empty(quiz, code):
                             "again before it is answered.")
 
 
-def _set_score(quiz):
+def _set_score(quiz: typed.EitherQuiz) -> None:
     """Set the quiz's "score" and "passed" from the results that count (_pairs). The caller
     has made sure that some do (_refuse_empty), so the total is never 0."""
     quiz["score"] = _score(_pairs(quiz))
@@ -1548,14 +1743,14 @@ def _set_score(quiz):
         quiz["passed"] = False
 
 
-def _testout_short(quiz):
+def _testout_short(quiz: typed.EitherQuiz) -> bool:
     """A test-out left with fewer counted answers than the fewest a test-out may ask
     (questions set aside, as repeats or for a wrong key): too little evidence for a pass,
     however many were right, and not a sitting that counts against the daily limit."""
     return quiz["kind"] == "testout" and len(_pairs(quiz)) < C.QUIZ_KINDS["testout"][1]
 
 
-def _score(pairs):
+def _score(pairs: List[Tuple[typed.Question, typed.Result]]) -> typed.Score:
     """{"correct", "total", "percent"}, and "partial_credit" when a written answer earned part of
     its credit. The percent is on the pass's scale: answers counted right out of the total.
     Partial credit on written answers is listed, never added in.
@@ -1564,11 +1759,12 @@ def _score(pairs):
     {"question": its number in the quiz, "score", "counted": "right" or "wrong"}."""
     total = len(pairs)
     correct = sum(1 for _q, result in pairs if result["verdict"] == "correct")
-    out = {"correct": correct, "total": total,
-           "percent": int(math.floor(100.0 * correct / total + 0.5)) if total else 0}
-    part = [{"question": _number(result["id"]), "score": result["score"],
-             "counted": "right" if result["verdict"] == "correct" else "wrong"}
-            for _q, result in pairs if result["score"] is not None and 0 < result["score"] < 1]
+    out: typed.Score = {"correct": correct, "total": total,
+                        "percent": int(math.floor(100.0 * correct / total + 0.5)) if total else 0}
+    part: List[typed.PartialCredit] = [
+        {"question": _number(result["id"]), "score": result["score"],
+         "counted": "right" if result["verdict"] == "correct" else "wrong"}
+        for _q, result in pairs if result["score"] is not None and 0 < result["score"] < 1]
     if part:
         out["partial_credit"] = part
     return out
@@ -1580,7 +1776,7 @@ def _number(qid):
     return int(digits) if digits else 0
 
 
-def _record_placement(home, state, cur, quiz, now):
+def _record_placement(home, state, cur, quiz: typed.QuizBeingGraded, now):
     """A placement quiz seeds the learner's starting point; it is not a quiz on any one concept.
     Taken after a skip it only adds seeds (placement.apply_result)."""
     placement.refuse_if_placed(state)
@@ -1590,7 +1786,7 @@ def _record_placement(home, state, cur, quiz, now):
     answers = [{"concept_id": concept_of[result["id"]], "correct": result["verdict"] == "correct"}
                for result in quiz["results"]]
     quiz["review"] = _review(quiz)
-    dirty = _save_files(home, cur, quiz)
+    dirty = _save_files(home, cur, _whole(quiz))
     placed = placement.apply_result(home, state, cur, answers, now)   # commits
     out = {"quiz_id": quiz["quiz_id"], "kind": quiz["kind"], "title": quiz["title"],
            "score": quiz["score"], "review": quiz["review"]}
@@ -1603,14 +1799,26 @@ def _record_placement(home, state, cur, quiz, now):
 
 # --- grading a quiz into the learner's state (record and amend) --------------------------
 
-def _touched(quiz):
+def _whole(quiz: typed.EitherQuiz) -> typed.QuizRecord:
+    """The quiz as the whole record it now is. `quiz record` builds its record in steps
+    (typed.QuizBeingGraded): the score and the pass (_set_score), the log (quizlog.begin)
+    and, last, the review (_review). The caller has just set the last of them, and says so
+    here; from here on the record may be saved and read as a typed.QuizRecord.
+
+    Nothing is checked or copied: the same table comes back. It is a statement to the
+    reader and to a type checker, and the tests hold it to what it says
+    (tests/test_typed.py watches what this returns)."""
+    return cast(typed.QuizRecord, quiz)
+
+
+def _touched(quiz: typed.EitherQuiz):
     """The concepts a quiz changes: its concept, or a sheet's planned concepts."""
     if quiz["kind"] in SHEET_KINDS:
         return list(quiz.get("concepts") or [])
     return [quiz["concept"]] if quiz.get("concept") else []
 
 
-def _part(quiz, cid):
+def _part(quiz: typed.EitherQuiz, cid):
     """Where the record keeps one concept's "before"/"after" rows and schedule "quality":
     the record itself for a quiz on one concept, quiz["per_concept"][cid] on a sheet."""
     if quiz["kind"] in SHEET_KINDS:
@@ -1618,7 +1826,7 @@ def _part(quiz, cid):
     return quiz
 
 
-def _pairs(quiz, cid=None, every=False):
+def _pairs(quiz: typed.EitherQuiz, cid=None, every=False) -> List[Tuple[typed.Question, typed.Result]]:
     """(question, result) pairs in question order; with `cid`, only that concept's on a sheet.
 
     A question set aside at grading or by an amendment (it repeated an earlier question,
@@ -1634,13 +1842,13 @@ def _pairs(quiz, cid=None, every=False):
     return pairs
 
 
-def _as_transfer(q, result):
+def _as_transfer(q: typed.Question, result: typed.Result):
     """Does this answer count as one in a new setting? Not when the tutor judged that the
     question did not really use the idea in a new setting ("not_transfer")."""
     return bool(q["is_transfer"]) and not result.get("not_transfer")
 
 
-def _passed_on(quiz, cid):
+def _passed_on(quiz: typed.EitherQuiz, cid):
     """Did the learner pass this concept's part of the quiz? Every account of a quiz's outcome
     asks here: the concept's `recent` entry, the review XP, the record reply and its `say`,
     `quiz review` and the report. A quiz on one concept is that concept's part, so the
@@ -1653,7 +1861,7 @@ def _passed_on(quiz, cid):
     return sm2.is_pass(score["correct"], score["total"], share=quiz["kind"] == "mixed")
 
 
-def _shares(quiz, cur=None):
+def _shares(quiz: typed.QuizRecord, cur=None):
     """Each concept's share of a mixed or milestone sheet, in the sheet's order, read from the
     record alone: [{"id", "title", "score", "passed"}]. "score" counts the concept's own
     questions and "passed" is _passed_on, so `quiz review` and the report tell a topic's
@@ -1674,7 +1882,7 @@ def _shares(quiz, cur=None):
     return out
 
 
-def _snapshot(state, cur, quiz, today, cids):
+def _snapshot(state, cur, quiz: typed.EitherQuiz, today, cids):
     """How things stand before this command changes them: what the reply compares against.
 
     `seeds` are the prerequisites a passed test-out will vouch for (a test-out on a
@@ -1692,7 +1900,7 @@ def _snapshot(state, cur, quiz, today, cids):
             "projects": projects.available_ids(state, cur, today)}
 
 
-def _grade_and_save(home, state, cur, quiz, was, event_type, now, cids, owed=None):
+def _grade_and_save(home, state, cur, quiz: typed.EitherQuiz, was, event_type, now, cids, owed=None):
     """Fold a graded quiz into the learner's state, save it all in one commit, build the reply.
 
     The rows of `cids` must stand as they did before the quiz; `was` is the
@@ -1718,7 +1926,7 @@ def _grade_and_save(home, state, cur, quiz, was, event_type, now, cids, owed=Non
         # _stand_behind notes this test-out on it.
         placement.mark(state, was["seeds"], quiz_day, quiz["quiz_id"])
         quiz["seeded"] = quiz.get("seeded", []) + was["seeds"]
-        _update_concepts(state, cur, quiz, cids, quiz_day, left, first)
+        _update_concepts(state, cur, quiz, cids, quiz_day, left)
         if kind == "testout":
             credited = _credit(state, cur, quiz, was["seeds"], quiz_day)
             _stand_behind(state, cur, quiz)
@@ -1727,7 +1935,7 @@ def _grade_and_save(home, state, cur, quiz, was, event_type, now, cids, owed=Non
             _count_milestone(state, quiz_day)
         earned = _award_xp(state, cur, quiz, cids, quiz_day, today, first)
     else:
-        _note_failed_testout(state, cur, quiz, cids, quiz_day, first)
+        _note_failed_testout(state, cur, quiz, cids, quiz_day)
         if first:
             event_type = "testout_failed"
     _keep_tagged_mistakes(state, quiz)
@@ -1741,6 +1949,7 @@ def _grade_and_save(home, state, cur, quiz, was, event_type, now, cids, owed=Non
     badges = gamify.check_badges(state, cur, today, event=event)
     quiz["badges"] = quiz.get("badges", []) + [badge["id"] for badge in badges]
     quiz["review"] = _review(quiz)
+    quiz = _whole(quiz)
     if first:
         # What the learner had asked to do next (`next`) and this quiz has met leaves the list
         # in this same save, whoever records the quiz (the command, or a replay): a test-out
@@ -1761,21 +1970,23 @@ def _grade_and_save(home, state, cur, quiz, was, event_type, now, cids, owed=Non
     if owed is not None:
         if not quizlog.same_amendment(payload, owed):
             raise _owed_first(quiz, owed)       # before any file is written
-        saved = {"dirty": [], "removed": []}    # saved then, and not to be saved twice
+        written: List[str] = []                 # saved then, and not to be saved twice
+        removed: List[str] = []
     else:
         saved = store.commit(home, state, event_type, payload, now)
+        written, removed = saved["dirty"], saved["removed"]
     if not first:
         dirty = _save_files(home, cur, quiz)
 
     reply = _reply(state, cur, quiz, was, cids, counted, earned, credited, badges, today)
     if owed is not None:
         reply["saved_earlier"] = owed["event"].get("at")
-    reply["dirty"] = dirty + saved["dirty"]
-    reply["removed"] = saved["removed"]
+    reply["dirty"] = dirty + written
+    reply["removed"] = removed
     return reply
 
 
-def _update_concepts(state, cur, quiz, cids, quiz_day, left, first):
+def _update_concepts(state, cur, quiz: typed.EitherQuiz, cids, quiz_day, left):
     """Fold a counted quiz into the row of each concept in `cids` (_update_concept), keeping
     each schedule's quality in the record.
 
@@ -1785,27 +1996,27 @@ def _update_concepts(state, cur, quiz, cids, quiz_day, left, first):
         if left and cid in left["ids"]:
             # A capstone resting on a later subject: not credited, not quizzed. The sitting
             # itself is still kept, for the daily limit and the fresh-questions check.
-            if first:
-                row = store.row(state, cid)
-                _note_testout_sat(row, quiz)
-                store.set_row(state, cid, row)
+            row = store.row(state, cid)
+            _note_testout_sat(row, quiz)
+            store.set_row(state, cid, row)
             continue
         _part(quiz, cid)["quality"] = _update_concept(state, cur, quiz, cid, quiz_day)
 
 
-def _graded_payload(quiz, cids, first):
+def _graded_payload(quiz: typed.QuizRecord, cids, first) -> typed.GradedPayload:
     """What the history keeps of a graded quiz: the payload of a quiz_record, testout_failed
     or quiz_amend event (the module docstring lists its fields and who reads them). `first`
     is False for an amendment, whose payload also says which questions were amended, and why."""
     kind, score = quiz["kind"], quiz["score"]
-    payload = {"quiz_id": quiz["quiz_id"], "kind": kind, "concept": quiz.get("concept"),
-               "n_correct": score["correct"], "total": score["total"], "percent": score["percent"],
-               "quality": quiz.get("quality"),
-               "questions": [_without_empty({"id": result["id"], "verdict": result["verdict"],
-                                             "pattern": result["pattern"],
-                                             "set_aside": result.get("set_aside"),
-                                             "not_transfer": result.get("not_transfer")})
-                             for result in quiz["results"]]}
+    payload: typed.GradedPayload = {
+        "quiz_id": quiz["quiz_id"], "kind": kind, "concept": quiz.get("concept"),
+        "n_correct": score["correct"], "total": score["total"], "percent": score["percent"],
+        "quality": quiz.get("quality"),
+        "questions": [_without_empty({"id": result["id"], "verdict": result["verdict"],
+                                      "pattern": result["pattern"],
+                                      "set_aside": result.get("set_aside"),
+                                      "not_transfer": result.get("not_transfer")})
+                      for result in quiz["results"]]}
     if kind in SHEET_KINDS:
         payload["concepts"] = cids
         payload["quality"] = {cid: _part(quiz, cid).get("quality") for cid in cids}
@@ -1816,33 +2027,39 @@ def _graded_payload(quiz, cids, first):
     return payload
 
 
-def _note_failed_testout(state, cur, quiz, cids, quiz_day, first):
+def _note_failed_testout(state, cur, quiz: typed.EitherQuiz, cids, quiz_day):
     """A failed test-out changes nothing about where the concept stands, but what it showed
     is kept: the diagnosed mistakes go on the concept's row (on a capstone's test-out, a
     question that names the concept it tests puts its mistake on that concept, by
     _keep_tagged_mistakes, and the rest stay in the quiz record), and the row counts the
     day's test-outs and remembers this one, in `last_testout` and `quiz_ids`, so its
-    questions are not served again."""
+    questions are not served again. The same when a correction grades it again, which
+    counts nothing twice; a correction that leaves it too short to count has first taken
+    the sitting off the row (_restore_testout_sat), and it is noted here as it now stands."""
     for cid in cids:
         row = store.row(state, cid)
-        if first:
-            _note_testout_sat(row, quiz)
+        _note_testout_sat(row, quiz)
         if cur.kind(cid) != "capstone":
             row["mistakes"] = store.merge_mistakes(_mistakes(quiz, _own(quiz, cid)), row["mistakes"])
         store.set_row(state, cid, row)
 
 
-def _note_testout_sat(row, quiz):
+def _note_testout_sat(row, quiz: typed.EitherQuiz):
     """Keep a test-out that did not become a quiz on the concept's row (a failed one, or a
     pass on a capstone left for later): the day's count, and the quiz itself in
     `last_testout` and `quiz_ids`. Counted once however often it is called for one quiz.
 
-    A test-out too short to count (_testout_short) is kept in `last_testout` only, which
-    still keeps its questions from being asked again: it is not counted against the day,
-    so a fresh one can follow at once, and it is not one of the test-outs the growing wait
-    counts (session's testout_reopens reads `quiz_ids` and `testouts`)."""
+    A test-out too short to count (_testout_short) is kept in `last_testout` and in
+    `short_testouts` (the newest QUIZ_IDS_KEPT of them), not in `quiz_ids`: it is not
+    counted against the day, so a fresh one can follow at once, and it is not one of the
+    test-outs the growing wait counts (session's testout_reopens reads `quiz_ids` and
+    `testouts`). Its questions are still not asked again, now or once a later test-out is
+    the row's last: the fresh-questions check reads `short_testouts` too (_row_quiz_ids).
+    This is the one place that says whether a sitting counts against the day and the wait;
+    quiz new and the reply's promise read what it leaves, through session.testout_waits."""
     if _testout_short(quiz):
         row["last_testout"] = quiz["quiz_id"]
+        row["short_testouts"] = _newest_first(quiz["quiz_id"], row.get("short_testouts"))
         return
     if row.get("last_testout") != quiz["quiz_id"]:
         row["testouts"] = session.count_one_more(row.get("testouts"), quiz["date"])
@@ -1857,18 +2074,26 @@ def _with_quiz(row, quiz_id):
     earlier = row.get("quiz_ids")
     if not isinstance(earlier, list):
         earlier = [row.get("last_quiz"), row.get("last_testout")]
+    return _newest_first(quiz_id, earlier)
+
+
+def _newest_first(quiz_id, earlier):
+    """`quiz_id` put first on a row's list of quiz ids (`quiz_ids`, `short_testouts`), once,
+    and the list cut to its newest QUIZ_IDS_KEPT. What is not a quiz id is dropped, and a
+    list the row does not have yet starts here."""
+    earlier = earlier if isinstance(earlier, list) else []
     ids = [quiz_id] + [qid for qid in earlier if isinstance(qid, str) and qid and qid != quiz_id]
     return ids[:QUIZ_IDS_KEPT]
 
 
-def _own(quiz, cid, pairs=None):
+def _own(quiz: typed.EitherQuiz, cid, pairs: Optional[List[Tuple[typed.Question, typed.Result]]] = None):
     """The (question, result) pairs of a quiz that are about `cid` itself: on a capstone's
     test-out, a question that names another concept (its concept_id) is that concept's."""
     pairs = _pairs(quiz, cid) if pairs is None else pairs
     return [(q, result) for q, result in pairs if q.get("concept_id") in (None, cid)]
 
 
-def _keep_tagged_mistakes(state, quiz):
+def _keep_tagged_mistakes(state, quiz: typed.EitherQuiz):
     """On a capstone's test-out a question may name the concept it tests (its concept_id).
     Each wrong answer on such a question is kept as a mistake on that concept, pass or fail,
     so the concept's next lesson or quiz can start from it. quiz["tagged"] keeps each such
@@ -1876,7 +2101,7 @@ def _keep_tagged_mistakes(state, quiz):
     if quiz["kind"] in SHEET_KINDS:
         return
     own = quiz.get("concept")
-    by_concept = {}
+    by_concept: Dict[str, List[Tuple[typed.Question, typed.Result]]] = {}
     for q, result in _pairs(quiz):
         tagged = q.get("concept_id")
         if tagged and tagged != own:
@@ -1892,14 +2117,14 @@ def _keep_tagged_mistakes(state, quiz):
         store.set_row(state, cid, row)
 
 
-def _take_back_tagged_mistakes(state, quiz):
+def _take_back_tagged_mistakes(state, quiz: typed.QuizRecord):
     """Undo _keep_tagged_mistakes before an amended quiz is graded again; mistakes noted on
     those concepts since are kept."""
     for cid, part in (quiz.get("tagged") or {}).items():
         _restore_mistakes_of(state, quiz["quiz_id"], cid, part)
 
 
-def _finish_onboarding(state, quiz, credited):
+def _finish_onboarding(state, quiz: typed.EitherQuiz, credited):
     """A test-out passed before placement places the learner as a placement would, so it
     finishes onboarding: placement counts as skipped, and can still be taken later to add
     more. The record says which test-out did it."""
@@ -1917,7 +2142,7 @@ def _finish_onboarding(state, quiz, credited):
         "by_testout": quiz["quiz_id"]}}
 
 
-def _left_for_later(cur, quiz):
+def _left_for_later(cur, quiz: typed.EitherQuiz):
     """For a test-out on a subject's capstone: what the pass does not credit because it rests
     on a later subject ({"ids", "titles", "waits_for"}), or None."""
     cid = quiz.get("concept")
@@ -1927,7 +2152,7 @@ def _left_for_later(cur, quiz):
     return left if left["ids"] else None
 
 
-def _credit(state, cur, quiz, seeds, quiz_day):
+def _credit(state, cur, quiz: typed.EitherQuiz, seeds, quiz_day):
     """What a passed test-out placed as unverified: {"n", "by_domain"}. On a subject's
     capstone, the whole subject and everything beneath it (placement.credit_subject)."""
     cid = quiz["concept"]
@@ -1939,7 +2164,7 @@ def _credit(state, cur, quiz, seeds, quiz_day):
         if left["ids"]:
             quiz["left_for_later"] = left
     else:
-        by_domain = {}
+        by_domain: Dict[str, int] = {}
         for sid in seeds:
             by_domain[cur.domain(sid)] = by_domain.get(cur.domain(sid), 0) + 1
         got = {"n": len(seeds), "by_domain": by_domain}
@@ -1951,7 +2176,7 @@ def _credit(state, cur, quiz, seeds, quiz_day):
     return got
 
 
-def _stand_behind(state, cur, quiz):
+def _stand_behind(state, cur, quiz: typed.EitherQuiz):
     """A passed test-out vouches for a set of concepts, and places those of them never
     started (placement.mark, _credit). One of them that an earlier test-out had already placed
     changes in nothing but this: the row's `seeded_also` gains this quiz's id, after the
@@ -1982,7 +2207,7 @@ def _by_a_testout(seeded_by):
     return isinstance(seeded_by, str) and seeded_by.startswith("q-")
 
 
-def _update_concept(state, cur, quiz, cid, quiz_day):
+def _update_concept(state, cur, quiz: typed.EitherQuiz, cid, quiz_day):
     """The quiz's effect on one concept: window, mastery, ONE schedule update, mistakes,
     `recent`, `retries` (on a retry), `checked_on` (on a check), `last_quiz` and, the first
     time it is completed, `completed_on`.
@@ -2033,7 +2258,7 @@ def _update_concept(state, cur, quiz, cid, quiz_day):
     return quality
 
 
-def _schedule_update(row, quiz, right, quiz_day, new_mastery):
+def _schedule_update(row, quiz: typed.EitherQuiz, right, quiz_day, new_mastery):
     """(the row's new schedule fields, the schedule's quality) from the one rule that applies,
     both of them the schedule module's: sm2.update_milestone for a concept's share of a
     milestone sheet, sm2.update_etta2 after every other quiz.
@@ -2046,7 +2271,7 @@ def _schedule_update(row, quiz, right, quiz_day, new_mastery):
                             quiz_day, new_mastery, share=quiz["kind"] == "mixed")
 
 
-def _mistakes(quiz, pairs):
+def _mistakes(quiz: typed.EitherQuiz, pairs: List[Tuple[typed.Question, typed.Result]]):
     """These wrong answers as stored mistakes, answered ones before blanks, transfer misses first.
     Each names the quiz and the question it comes from ("source"), which is how a correction
     or a relabel finds it again on the concept's row (_without_the_quiz, _move_mistake)."""
@@ -2074,7 +2299,7 @@ def _count_milestone(state, quiz_day):
     state["milestones"] = {"last": quiz_day.isoformat(), "count": count + 1}
 
 
-def _award_xp(state, cur, quiz, cids, quiz_day, today, first):
+def _award_xp(state, cur, quiz: typed.EitherQuiz, cids, quiz_day, today, first):
     """XP this quiz earns, given after the rows are updated. Every grant is guarded in the
     state (award flags, review_xp_date, the milestone only on record), so grading again
     never repeats one."""
@@ -2097,7 +2322,7 @@ def _award_xp(state, cur, quiz, cids, quiz_day, today, first):
 
 # --- the reply -----------------------------------------------------------------------------
 
-def _reply(state, cur, quiz, was, cids, counted, earned, credited, badges, today):
+def _reply(state, cur, quiz: typed.QuizRecord, was, cids, counted, earned, credited, badges, today):
     """The reply of `quiz record` and `quiz amend`: the state after the grading, compared
     with the snapshot `was` taken before it.
 
@@ -2179,7 +2404,7 @@ def today_minutes(state, today):
     return {"minutes_today": minutes, "goal_met": minutes >= goal}
 
 
-def _outcome(state, cur, quiz, was, cid, now_status, counted, today):
+def _outcome(state, cur, quiz: typed.QuizRecord, was, cid, now_status, counted, today):
     """Where one concept stands after the quiz: mastery, schedule, gate, retry, outlook,
     struggle."""
     row = store.row(state, cid)
@@ -2236,7 +2461,8 @@ def _retry(state, cur, cid, today, look):
     return out
 
 
-def _mastery_why(quiz, cid, before_row, row, was_complete, cleared, pairs):
+def _mastery_why(quiz: typed.QuizRecord, cid, before_row, row, was_complete, cleared,
+                 pairs: List[Tuple[typed.Question, typed.Result]]):
     """One sentence on why mastery moved as it did: what the quiz added to the last
     WINDOW answers and what dropped out of them. After an amendment, `before_row` is the
     row as the first grading left it, and the sentence says the correction replaced it."""
@@ -2267,7 +2493,7 @@ def _mastery_why(quiz, cid, before_row, row, was_complete, cleared, pairs):
             "so mastery %s." % (added, added_right, C.WINDOW, reason, moved))
 
 
-def _lowering_rise(quiz, cid, window, before, after):
+def _lowering_rise(quiz: typed.QuizRecord, cid, window, before, after):
     """The clause that says why mastery rose after a correction that leaves a right answer
     out or counts a question as an ordinary one (LOWERING_BASES): the window is
     left with fewer answers in a new setting than are scored on their own
@@ -2339,7 +2565,7 @@ def _score_said(score):
     return said
 
 
-def _say(state, cur, quiz, outcome, counted, credited, relocked, next_item, was, today):
+def _say(state, cur, quiz: typed.QuizRecord, outcome, counted, credited, relocked, next_item, was, today):
     """One or two honest sentences about what the result means, in the learner's terms.
 
     True to the gate: a pass that does not complete the concept says why and
@@ -2353,14 +2579,18 @@ def _say(state, cur, quiz, outcome, counted, credited, relocked, next_item, was,
                 % (said, C.QUIZ_KINDS["testout"][1], quiz["score"]["total"], _set_aside_said(quiz, one)))
         if was.get("taken_back"):
             return _say_taken_back(said, title, None, was["taken_back"])
+        # When, by the function quiz new refuses on: the sentence is not worked out from
+        # the score here while quiz new reads the row (C413).
+        opens = session.testout_waits(state, cur, quiz["concept"], today)
         return ("%s it is not a pass. Nothing has changed: %s stays where it was in the course. A fresh "
-                "test-out on it can be taken right away, with new questions." % (said, title))
+                "test-out on it can be taken %s, with new questions."
+                % (said, title, _when(opens, today) if opens else "right away"))
     if not counted and was.get("taken_back"):
         return _say_taken_back(said, title, needed, was["taken_back"])
     if not counted:
         text = ("%s - not enough to test out of %s (%d%% needed). Nothing has changed: it stays "
                 "where it was in the course." % (said, title, needed))
-        opens = session.testout_reopens(state, cur, quiz["concept"], today)
+        opens = session.testout_waits(state, cur, quiz["concept"], today)
         if opens:
             text += " Another test-out on it opens %s, with new questions." % _when(opens, today)
         return text
@@ -2390,10 +2620,17 @@ def _say(state, cur, quiz, outcome, counted, credited, relocked, next_item, was,
 def _say_not_passed(title, said, needed, outcome, back, later, today):
     """A quiz under the passing score: where mastery stands against the gate, then the way
     on. `back` says when the review comes (_comes_back) and `later` offers the retry
-    (_retry_offer); after two misses on one day the advice of _two_misses_advice replaces both."""
+    (_retry_offer); after two misses on one day the advice of _two_misses_advice replaces both.
+
+    Such a quiz can still complete the topic (6 of 8 with both questions in a new setting
+    right is 81%), so a cleared gate says "is now complete" or "stays complete" by the
+    gate's "newly", as a pass does in _say, and the first of the two gives the reason."""
     gate = outcome["gate"]
     text = "%s, under the %d%% passing score for one quiz." % (said, needed)
-    if gate["cleared"]:
+    if gate["cleared"] and gate["newly"]:
+        text += " %s is now complete: its mastery is %d%%, and %d%% completes the topic." % (
+            title, mastery.percent_shown(gate["mastery"], True), _percent(C.GATE))
+    elif gate["cleared"]:
         text += " %s stays complete: its mastery is %d%%." % (
             title, mastery.percent_shown(gate["mastery"], True))
     else:
@@ -2429,7 +2666,7 @@ def _say_taken_back(said, title, needed, taken_back):
     return text
 
 
-def _set_aside_said(quiz, one):
+def _set_aside_said(quiz: typed.QuizRecord, one):
     """The questions a quiz leaves out of its count, in the learner's words, by the reason
     they were set aside (grading.SET_ASIDE). `one`: the sentence is about a single question."""
     reasons = {result["set_aside"] for result in quiz["results"] if result.get("set_aside")}
@@ -2441,7 +2678,7 @@ def _set_aside_said(quiz, one):
     return "the repeated question%s" % plural
 
 
-def _say_check(state, cur, quiz, outcome, said, relocked, next_item, was, today):
+def _say_check(state, cur, quiz: typed.QuizRecord, outcome, said, relocked, next_item, was, today):
     """A check of a placed concept: it held up; or it was passed but is an answer short of
     the evidence a completed concept needs (a short retry settles it); or the concept
     needs teaching (no retry)."""
@@ -2511,7 +2748,7 @@ def _placed_by(cur, seeded_by, today):
     match = re.match(r"^q-(\d{4})(\d{2})(\d{2})-\d{6}-(.+?)(-\d+)?$", str(seeded_by or ""))
     if match and cur.has(match.group(4)):
         day = "%s-%s-%s" % match.group(1, 2, 3)
-        return "the %s test-out %s" % (cur.meta(match.group(4))["title"], _when(day, today))
+        return "%s %s" % (curriculum.the(cur.meta(match.group(4))["title"] + " test-out"), _when(day, today))
     return "placement or a test-out"
 
 
@@ -2529,7 +2766,7 @@ def _credited_sentence(cur, credited):
     return text + "."
 
 
-def _say_left_for_later(cur, quiz, said, credited):
+def _say_left_for_later(cur, quiz: typed.QuizRecord, said, credited):
     """A passed capstone test-out on a subject part of which rests on a later subject."""
     left = quiz["left_for_later"]
     text = "%s - a pass." % said
@@ -2592,7 +2829,7 @@ def _two_misses_advice(title, when):
             % (title, title, when))
 
 
-def _say_sheet(quiz, outcomes, today, milestone):
+def _say_sheet(quiz: typed.QuizRecord, outcomes, today, milestone):
     """A mixed or milestone sheet: what held up, what held up but is no longer complete,
     and what needs another look. "Everything held up" only when nothing failed and
     nothing fell from complete. A concept that was complete and is not any more is always
@@ -2641,7 +2878,7 @@ def _slipped_note(item, today):
     return "%s (%d of %d, back %s)" % (item["title"], score["correct"], score["total"], when)
 
 
-def _fell_note(quiz, item, today):
+def _fell_note(quiz: typed.QuizRecord, item, today):
     """"The Coordinate Plane (mastery 79%; back tomorrow; it needs a right answer in a new
     setting)": a concept whose share passed but whose mastery fell under the gate."""
     note = "%s (mastery %d%%; back %s" % (item["title"], mastery.percent_shown(item["gate"]["mastery"], False),
@@ -2670,11 +2907,13 @@ def _say_news(reply):
                 "Module" if reason.startswith("module:") else "Subject", grant.get("title") or reason.split(":", 1)[1],
                 placed, of)
     if reply.get("projects_unlocked"):
-        text += " New project open: %s." % _names([item["title"] for item in reply["projects_unlocked"]])
+        opened = [item["title"] for item in reply["projects_unlocked"]]
+        text += " New %s open: %s." % ("project" if len(opened) == 1 else "projects", _names(opened))
     if reply.get("level"):
         text += " Level %d: %s." % (reply["level"]["level"], reply["level"]["title"])
     if reply.get("badges"):
-        text += " Badge earned: %s." % _names([badge["name"] for badge in reply["badges"]])
+        earned = [badge["name"] for badge in reply["badges"]]
+        text += " %s earned: %s." % ("Badge" if len(earned) == 1 else "Badges", _names(earned))
     return text
 
 
@@ -2727,7 +2966,7 @@ def review(home, quiz_id, cur=None):
                            "review": quiz["review"]})
 
 
-def _review(quiz):
+def _review(quiz: typed.EitherQuiz) -> List[typed.ReviewEntry]:
     """One entry per question. The key's answer appears only for a wrong objective answer.
     A question left out of the count, or counted as an ordinary question, says so."""
     entries = []
@@ -2748,7 +2987,7 @@ def _review(quiz):
     return entries
 
 
-def _brief_review(quiz):
+def _brief_review(quiz: typed.QuizRecord) -> List[typed.ReviewEntry]:
     """The review as the record reply gives it: a question the key marked right, that no one
     judged or overrode, is listed by id and verdict only (the tutor wrote it and has the
     learner's answer); everything else in full. The stored record and `quiz review` keep
@@ -2763,20 +3002,22 @@ def _brief_review(quiz):
     return [short.get(entry["id"], entry) for entry in quiz["review"]]
 
 
-def _save_files(home, cur, quiz):
+def _save_files(home, cur, quiz: typed.QuizRecord):
     """Write the learner's readable report and, beside it, the quiz record. Returns both
     paths, the record's first.
 
     The record is written last, because it is what says that a question was amended or
     relabeled: whichever write fails, the record on file is still the earlier one, so the
-    repeated command writes both files again (for an amendment, see _owed_files)."""
+    repeated command writes both files again (for a correction or a relabel that the
+    history already holds, quizlog.owed finds it, and the `owed` branch of _grade_and_save
+    or of _relabel writes the files and saves nothing a second time)."""
     report_path = store.quiz_record_path(quiz.get("quiz_id"))[:-len(".json")] + ".md"
     depth = report_path.count("/")
     report = store.write_text(home, report_path, _report(quiz, "../" * depth, cur))
     return store.save_quiz_record(home, quiz) + [report]
 
 
-def _report(quiz, to_home="", cur=None):
+def _report(quiz: typed.QuizRecord, to_home="", cur=None) -> str:
     """The learner's copy of a recorded quiz, as markdown. Every result is a word, never a
     color or a symbol alone. `to_home` leads from the report's folder back to the home,
     for the figures' links; `cur` gives a sheet's topics their titles."""
@@ -2814,7 +3055,7 @@ def _share_line(share):
     return line
 
 
-def _report_question(quiz, number, q, result, to_home):
+def _report_question(quiz: typed.QuizRecord, number, q: typed.Question, result: typed.Result, to_home):
     """The report's paragraphs for one question, in order: heading with the verdict, prompt,
     figure, options, the learner's answer, then whatever applies of the right answer, the
     explanation, the tutor's feedback, the pattern to watch, and how the result was counted,
@@ -2868,19 +3109,20 @@ def _report_question(quiz, number, q, result, to_home):
     return parts
 
 
-def _key_was_wrong(quiz, qid):
+def _key_was_wrong(quiz: typed.QuizRecord, qid):
     """Whether the tutor credited this question's answer with the basis "key_error": by a
-    correction ("amended"), or by an override at first grading, whose basis only the
-    record's log keeps (quizlog.override_basis). The tutor gives that basis for a wrong key
-    and for an ambiguous question alike. An override in a record whose log is gone does
-    not count: the log alone holds its basis."""
+    correction ("amended"), or at first grading, by an override or by its verdict on an
+    answer the checker could not read, whose basis only the record's log keeps
+    (quizlog.override_basis). The tutor gives that basis for a wrong key and for an
+    ambiguous question alike. A record whose log is gone does not count: the log alone
+    holds the basis."""
     change = (quiz.get("amended") or {}).get(qid)
     if change and change["basis"] == "key_error":
         return True
     return quizlog.override_basis(quiz, qid) == "key_error"
 
 
-def _counted_note(result):
+def _counted_note(result: typed.Result):
     """How an answer was counted when not as usual (the review's "counted"), else None."""
     if result.get("set_aside"):
         return grading.SET_ASIDE[result["set_aside"]]
@@ -2892,7 +3134,7 @@ def _counted_note(result):
 def _partial_credit_line(partial_credit):
     """The report's line on written answers that earned part of their credit."""
     each = ["question %d earned %s of its credit (counted as %s)" % (
-        item["question"], _decimal(item["score"]), item["counted"]) for item in partial_credit]
+        item["question"], _credit_shown(item["score"]), item["counted"]) for item in partial_credit]
     return ("Partial credit: %s. A written answer counts as right from %s. Partial credit shows how much of "
             "its credit an answer earned; it does not change the count or the pass."
             % ("; ".join(each), _decimal(C.FREE_RESPONSE_PASS)))
@@ -2903,9 +3145,42 @@ def _decimal(value):
     return ("%.2f" % value).rstrip("0").rstrip(".")
 
 
+def _credit_shown(score):
+    """A written answer's score as the report shows it: to two decimal places (_decimal),
+    but never as a mark it did not reach. 0.699 and 16/23 round to 0.7, the very number the
+    line's next sentence says counts as right, so they read "just under 0.7"; 0.999 rounds to
+    1, all of the credit, and reads "just under 1". Nor as none of it: only a score above 0
+    is listed as partial credit (_score), so one that rounds to 0 reads "just over 0", never
+    "earned 0 of its credit" under the words "Partial credit". Display only: the decision is
+    made on the whole number (grading.apply_judgment), and the score's "partial_credit" keeps
+    it as it was sent."""
+    shown = float(_decimal(score))
+    for mark in (C.FREE_RESPONSE_PASS, 1):
+        if score < mark <= shown:
+            return "just under %s" % _decimal(mark)
+    if score > 0 >= shown:
+        return "just over 0"
+    return _decimal(score)
+
+
+def _as_sent(value, limit=80):
+    """A value the tutor sent, as a refusal names it: as JSON ("correct", true, null,
+    ["hard"]), which is what the tutor wrote, never as Python writes it ('correct', True,
+    None); cut to `limit` characters."""
+    return _clip(json.dumps(value), limit)
+
+
+def _score_named(score):
+    """A written answer's score as a refusal names it to the tutor: to two decimal places
+    when that is the very number ("0.60"), and in full when it is not (0.699 as "0.699", not
+    "0.70", which would name a score under the passing one as the passing one)."""
+    short = "%.2f" % score
+    return short if float(short) == float(score) else repr(float(score))
+
+
 # --- amend -------------------------------------------------------------------------------
 
-def amend(home, state, cur, quiz_id, changes, now):
+def amend(home: str, state, cur, quiz_id, changes, now):
     """Correct a recorded quiz and work its effect out again, or relabel a mistake.
 
     A correction raises a result the key or the first judging got wrong
@@ -2961,6 +3236,7 @@ def amend(home, state, cur, quiz_id, changes, now):
         # A change that is new. One that was already accepted (an owed one, or one brought
         # in from another copy of the record) is taken as it was sent then.
         _refuse_unread_change_keys(named)
+        _refuse_unmeant_changes(quiz, named)
     if relabels:
         return _relabel(home, state, cur, quiz, named, now, owed)
     if owed is not None:
@@ -2986,9 +3262,13 @@ def amend(home, state, cur, quiz_id, changes, now):
     _take_back_tagged_mistakes(state, quiz)
     for cid in cids:
         if untouched:
+            _restore_testout_sat(state, quiz, cid)
             _restore_mistakes(state, quiz, cid)
         else:
             _restore(state, quiz, cid)
+            # A test-out that counted as a failed sitting before a correction made it a pass
+            # is still on the row as that sitting, which _restore leaves there.
+            _restore_testout_sat(state, quiz, cid)
     if was_a_pass and not quiz["passed"]:
         was["taken_back"] = _take_back_placements(state, quiz, cids)
     out = _grade_and_save(home, state, cur, quiz, was, "quiz_amend", now, cids, owed)
@@ -3071,7 +3351,63 @@ def _refuse_unread_change_keys(changes):
                         % (", ".join(CORRECTION_KEYS), ", ".join(RELABEL_KEYS)))
 
 
-def _concepts_to_amend(state, cur, quiz, quiz_id, named, in_time=False):
+def _refuse_unmeant_changes(quiz: typed.QuizRecord, changes) -> None:
+    """Refuse (E_BAD_AMEND) a correction that _amend_results would apply as something other
+    than it says, where until now nothing was said. A question is corrected once, so what
+    the change had meant could not be sent again.
+
+    - "feedback" that is not text: it was dropped, and the earlier feedback with it.
+    - A basis of LOWERING_BASES changes neither the verdict nor the score, so a "verdict"
+      or a "score" beside it must be the one the answer has: "not_transfer" with "verdict":
+      "correct" on a missed question was taken as the label's correction alone.
+    - Any other basis, on a question that is not a written answer: only "verdict" is read,
+      so a "score" that is no score, or that counts as incorrect beside "verdict":
+      "correct" (_said), is refused. On a written answer _amend_results compares the two.
+
+    `changes` is {question id: change}. A change with no basis that is known is left to the
+    refusal that asks for one, and a relabel has its own keys. As with a judgment
+    (_refuse_unmeant_judgments), null says nothing, and the check is for a change that is
+    new: one the history already holds is applied as it was read then."""
+    kinds = {q["id"]: q["type"] for q in quiz["questions"]}
+    results = {result["id"]: result for result in quiz["results"]}
+    for qid, change in changes.items():
+        if not isinstance(change, dict) or not _known_basis(change.get("basis")) or change["basis"] == RELABEL:
+            continue
+        feedback, score = change.get("feedback"), change.get("score")
+        if feedback is not None and not isinstance(feedback, str):
+            raise _bad_amend('%s: "feedback" takes only text, not %s.' % (qid, _as_sent(feedback)))
+        result = results[qid]
+        if change["basis"] in LOWERING_BASES:
+            given, stands = [], result["verdict"]
+            if change.get("verdict") not in (None, result["verdict"]):
+                given.append('"verdict": %s' % _as_sent(change["verdict"], 40))
+            if score is not None and not (grading.usable_score(score) and float(score) == result["score"]):
+                given.append('"score": %s' % _as_sent(score, 40))
+                stands += ", score %s" % _score_named(result["score"])
+            if given:
+                raise EttaError("E_BAD_AMEND",
+                                "%s: basis %s changes neither the verdict nor the score, and the change gives "
+                                "%s for an answer that stands as %s."
+                                % (qid, change["basis"], " and ".join(given), stands),
+                                "A question is corrected only once, so send the one change that is meant: a "
+                                "correction that raises the result (basis key_error, equivalent_answer or "
+                                'regrade) without this basis, or this basis with "verdict" and "score" left '
+                                "out. Nothing was changed.")
+        elif kinds[qid] != "free_response" and score is not None:
+            if not grading.usable_score(score):
+                raise _bad_amend('%s: "score" takes only a number from 0 to 1, not %s.'
+                                 % (qid, _as_sent(score, 40)))
+            said = _said(change)
+            if len({verdict for _words, verdict in said}) > 1:
+                raise EttaError("E_BAD_AMEND",
+                                "%s: its change says two things: %s." % (qid, ", and ".join(
+                                    words for words, _verdict in said)),
+                                '%s is not a written answer, so only its "verdict" is read: leave "score" '
+                                "out, or send no change for it if the answer is wrong. Nothing was changed."
+                                % qid)
+
+
+def _concepts_to_amend(state, cur, quiz: typed.QuizRecord, quiz_id, named, in_time=False):
     """(the concepts a correction to the questions `named` grades again, whether the quiz
     left its concept's row untouched), or E_AMEND_TOO_LATE when a later quiz stands in the way.
 
@@ -3107,7 +3443,7 @@ def _concepts_to_amend(state, cur, quiz, quiz_id, named, in_time=False):
     return cids, untouched
 
 
-def _left_row_untouched(quiz, quiz_id, row):
+def _left_row_untouched(quiz: typed.QuizRecord, quiz_id, row):
     """Is this a test-out that did not become a quiz on its concept's row, and is still the
     newest test-out on it?
 
@@ -3122,7 +3458,7 @@ def _left_row_untouched(quiz, quiz_id, row):
             and row.get("last_testout") in (None, quiz_id))
 
 
-def _as_saved(quiz, event):
+def _as_saved(quiz: typed.QuizRecord, event):
     """Bring the record's copies of the rows after the quiz up to how a saved correction left
     them, from the patch of its event (a patch holds each changed row whole).
 
@@ -3134,7 +3470,8 @@ def _as_saved(quiz, event):
     holds it, is what the correction earned and placed: the record's "xp", "badges",
     "seeded" and "credited" stay as they were before it."""
     patch = event.get("patch") if isinstance(event.get("patch"), dict) else {}
-    rows = patch.get("concepts") if isinstance(patch.get("concepts"), dict) else {}
+    concepts = patch.get("concepts")
+    rows = concepts if isinstance(concepts, dict) else {}
     for cid in _touched(quiz):
         part = _part(quiz, cid)
         if isinstance(rows.get(cid), dict) and isinstance(part.get("after"), dict):
@@ -3163,7 +3500,7 @@ def records_behind(home):
     return sorted(behind, key=lambda item: str(item["saved_at"]))
 
 
-def _owed_first(quiz, owed):
+def _owed_first(quiz: typed.QuizRecord, owed):
     """The refusal of any other change while a saved one still waits for its files."""
     payload = owed["event"]["payload"]
     if owed["key"] == "relabeled":
@@ -3188,18 +3525,20 @@ def _owed_first(quiz, owed):
                      "any other change. Nothing was changed." % kind)
 
 
-def _score_sent(change):
+def _score_sent(change: Optional[typed.Change]):
     """", score 0.75" for a saved correction that gave a written answer a score, so the
-    refusal says what to send again; nothing for any other change. The score is named in
-    full (0.875, not 0.88): only that very number is taken for the saved correction."""
+    refusal says what to send again; nothing for any other change, or where the saved event
+    holds no change for the question (None). The score is named in full (0.875, not 0.88):
+    only that very number is taken for the saved correction."""
     score = change.get("score") if isinstance(change, dict) else None
     if not grading.usable_score(score):
         return ""
-    short = _decimal(score)
-    return ", score %s" % (short if float(short) == float(score) else repr(float(score)))
+    number = cast(float, score)         # usable_score: a number, and not a bool
+    short = _decimal(number)
+    return ", score %s" % (short if float(short) == float(number) else repr(float(number)))
 
 
-def _take_back_placements(state, quiz, cids):
+def _take_back_placements(state, quiz: typed.QuizRecord, cids):
     """A passed test-out that a correction turned into a fail (a right answer set aside, as a
     repeat or for a wrong key): take back what the pass did beyond its own concept's row,
     which the caller has already put back as it stood before the quiz. Changes `state` and
@@ -3248,8 +3587,11 @@ def _take_back_placements(state, quiz, cids):
             row["seeded_by"] = others.pop(0) if others else None
         row["seeded_also"] = others or None     # store.set_row leaves out what is None
         store.set_row(state, cid, row)
-    for key in ("seeded", "credited", "subject_credit", "left_for_later", "quality"):
-        quiz.pop(key, None)
+    quiz.pop("seeded", None)
+    quiz.pop("credited", None)
+    quiz.pop("subject_credit", None)
+    quiz.pop("left_for_later", None)
+    quiz.pop("quality", None)
     placed = (state.get("onboarding") or {}).get("placement")
     if isinstance(placed, dict) and placed.get("by_testout") == quiz_id:
         placed["seeded"] = 0
@@ -3265,7 +3607,7 @@ def _take_back_placements(state, quiz, cids):
     return out
 
 
-def _amend_results(quiz, changes, now):
+def _amend_results(quiz: typed.QuizRecord, changes: Dict[str, typed.Change], now):
     """Apply {question id: {"verdict": "correct", "basis": ..., "score": optional,
     "feedback": optional}} to the stored results. Returns the ids changed. A result only
     ever moves up; the bases of LOWERING_BASES change what an answer counts for and leave
@@ -3307,11 +3649,12 @@ def _amend_results(quiz, changes, now):
                                 _INVALID_HINT if result["verdict"] == "correct" else ""))
         verdict = "correct" if new_score >= C.FREE_RESPONSE_PASS else "incorrect"
         if change.get("verdict") not in (None, verdict):
-            raise _bad_amend('%s: a score of %.2f is %s (%.2f is needed), which contradicts "verdict": %r.'
-                             % (qid, new_score, verdict, C.FREE_RESPONSE_PASS, change["verdict"]))
+            raise _bad_amend('%s: a score of %s is %s (%.2f is needed), which contradicts "verdict": %s.'
+                             % (qid, _score_named(new_score), verdict, C.FREE_RESPONSE_PASS,
+                                _as_sent(change["verdict"], 40)))
         if not new_score > result["score"]:
-            raise _bad_amend("%s: an amendment can only raise a result (it stands at %s, score %.2f)."
-                             % (qid, result["verdict"], result["score"]))
+            raise _bad_amend("%s: an amendment can only raise a result (it stands at %s, score %s)."
+                             % (qid, result["verdict"], _score_named(result["score"])))
         log[qid] = {"basis": change["basis"], "at": clock.iso(now),
                     "was": {"verdict": result["verdict"], "score": result["score"]}}
         if verdict != result["verdict"]:
@@ -3331,7 +3674,7 @@ _INVALID_HINT = (' A credited answer is never marked wrong; when the question or
                  'basis "invalid" leaves it out, counting neither way.')
 
 
-def _lower_result(q, result, basis):
+def _lower_result(q: typed.Question, result: typed.Result, basis):
     """Mark a right answer as set aside (for the reason of grading.SET_ASIDE that the basis
     names: "repeat" or "invalid"), or a question as an ordinary one ("not_transfer"),
     whatever its answer was. Setting aside is refused on a wrong or blank answer: it leaves
@@ -3359,7 +3702,7 @@ RELABEL_BLANK = "blank"     # it was left blank
 RELABEL_SAME = "same"       # it already carries the label
 
 
-def relabel_blocked(quiz, qid, pattern=None):
+def relabel_blocked(quiz: Union[typed.QuizRecord, typed.PartialRecord], qid, pattern=None):
     """Why question `qid` of the recorded quiz `quiz` has no mistake to relabel: RELABEL_RIGHT,
     RELABEL_BLANK or, with the new label `pattern`, RELABEL_SAME; None when it can be relabeled
     (or the record holds no result for it). The one rule for it: _relabel refuses a command by
@@ -3378,7 +3721,7 @@ def relabel_blocked(quiz, qid, pattern=None):
     return None
 
 
-def _relabel(home, state, cur, quiz, changes, now, owed=None):
+def _relabel(home, state, cur, quiz: typed.QuizRecord, changes: Dict[str, typed.Change], now, owed=None):
     """Change the error pattern of wrong answers on a recorded quiz, and nothing else.
 
     `changes` is {question id: {"basis": "relabel", "error_pattern", "note" (optional),
@@ -3432,19 +3775,21 @@ def _relabel(home, state, cur, quiz, changes, now, owed=None):
     if owed is not None:
         if not _same_relabel(payload, owed):
             raise _owed_first(quiz, owed)       # before any file is written
-        saved = {"dirty": [], "removed": []}    # saved then, and not to be saved twice
+        written: List[str] = []                 # saved then, and not to be saved twice
+        removed: List[str] = []
     else:
         saved = store.commit(home, state, "quiz_relabel", payload, now)
+        written, removed = saved["dirty"], saved["removed"]
     dirty = _save_files(home, cur, quiz)
     out = {"quiz_id": quiz["quiz_id"], "relabeled": list(changes),
            "review": [entry for entry in quiz["review"] if entry["id"] in changes],
-           "dirty": dirty + saved["dirty"], "removed": saved["removed"]}
+           "dirty": dirty + written, "removed": removed}
     if owed is not None:
         out["saved_earlier"] = owed["event"].get("at")
     return out
 
 
-def _move_relabeled(state, cur, quiz, moves):
+def _move_relabeled(state, cur, quiz: typed.QuizRecord, moves):
     """Carry each relabel into the kept mistakes of the concept's row. `moves` holds (concept
     id, question, the result as it was, the result as relabeled). A question whose concept
     the curriculum no longer has moves nothing.
@@ -3458,7 +3803,7 @@ def _move_relabeled(state, cur, quiz, moves):
             others = [mistake for mistake in _mistakes(quiz, [
                 pair for pair in _pairs(quiz)
                 if pair[0]["id"] != q["id"] and (pair[0].get("concept_id") or quiz.get("concept")) == cid])
-                if _mistake_key(mistake) == _mistake_key(was)]
+                if store.mistake_key(mistake) == store.mistake_key(was)]
             row = store.row(state, cid)
             row["mistakes"] = _move_mistake(row["mistakes"], was, now_labeled, others)
             store.set_row(state, cid, row)
@@ -3491,7 +3836,7 @@ def _move_mistake(kept, old, new, others):
         rest = [source for source in sources if source != moved]
         if mistake.get("source") == moved:
             mistake = next((other for other in others if other["source"] in rest), mistake)
-        left = _counting(mistake, rest, _times_seen(kept[index]) - len(sources))
+        left = _counting(mistake, rest, store.mistake_count(kept[index]) - len(sources))
         kept[index:index + 1] = [left] if left else []
         return store.merge_mistakes([new], kept)
     return kept
@@ -3507,18 +3852,12 @@ def _without_example(mistake):
     return {key: value for key, value in mistake.items() if key not in _EXAMPLE_FIELDS}
 
 
-def _times_seen(mistake):
-    """How many times a kept mistake was seen (as store.merge_mistakes counts it)."""
-    count = mistake.get("count")
-    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
-
-
 def _unnamed(mistake):
     """How many of a kept mistake's sightings name no quiz answer (a project review noted
     them); 0 for None, an entry that is not there."""
     if mistake is None:
         return 0
-    return max(0, _times_seen(mistake) - len(store.mistake_sources(mistake)))
+    return max(0, store.mistake_count(mistake) - len(store.mistake_sources(mistake)))
 
 
 def _counting(mistake, sources, unnamed):
@@ -3581,8 +3920,8 @@ def _without_the_quiz(live, quiz_id, before, after):
     example of a pattern may have changed since the quiz, when the answer shown then was
     credited or relabeled."""
     def by_pattern(mistakes):
-        """{what makes a mistake one entry (_mistake_key): the entry}."""
-        return {_mistake_key(mistake): mistake for mistake in mistakes if isinstance(mistake, dict)}
+        """{what makes a mistake one entry (store.mistake_key): the entry}."""
+        return {store.mistake_key(mistake): mistake for mistake in mistakes if isinstance(mistake, dict)}
 
     def answers(mistake):
         """The quiz answers an entry counts; none for an entry that is not there."""
@@ -3593,7 +3932,7 @@ def _without_the_quiz(live, quiz_id, before, after):
     since, earlier = [], []     # the patterns kept, in order
     for mistake in live:
         if isinstance(mistake, dict):
-            key = _mistake_key(mistake)
+            key = store.mistake_key(mistake)
             was = then.get(key)
             fresh = [source for source in answers(mistake)
                      if source.get("quiz") != quiz_id and source not in answers(was)]
@@ -3603,7 +3942,7 @@ def _without_the_quiz(live, quiz_id, before, after):
                 since.append(key)
     for mistake in before:
         if isinstance(mistake, dict):
-            key = _mistake_key(mistake)
+            key = store.mistake_key(mistake)
             here, there = answers(now.get(key)), answers(then.get(key))
             # Kept: still counted on the row, or pushed off the list by the quiz's mistakes
             # (in neither). Gone since: `after` counted it and the row does not. One that
@@ -3634,13 +3973,6 @@ def _shows(mistake, sources, unnamed):
     return mistake["source"] in sources if mistake.get("source") else unnamed > 0
 
 
-def _mistake_key(mistake):
-    """What makes two kept mistakes the same entry (as store.merge_mistakes counts them):
-    the pattern, or for a mistake without one, its question and date."""
-    pattern = " ".join(str(mistake.get("pattern") or "").replace("_", " ").lower().split())
-    return ("pattern", pattern) if pattern else ("question", mistake.get("q"), mistake.get("date"))
-
-
 def _unit_score(qid, value):
     """A free response's new score: a number from 0 to 1, or the amendment is refused (a
     score outside that range is a percentage or a point count, never held to 1)."""
@@ -3657,20 +3989,64 @@ def _bad_amend(message):
                      'free response add "score". Nothing was changed.')
 
 
-def _restore_mistakes(state, quiz, cid):
-    """Take back the mistakes a quiz added to a row, and nothing else (a failed test-out
-    changed only those).
+# What a test-out that did not become a quiz notes on its concept's row (_note_testout_sat).
+TESTOUT_SAT_FIELDS = ("testouts", "quiz_ids", "last_testout", "short_testouts")
+
+
+def _restore_testout_sat(state, quiz: typed.QuizRecord, cid):
+    """Take a test-out that did not become a quiz off its concept's row again, when the
+    correction being made leaves it too short to count (_testout_short): the day's count,
+    `quiz_ids`, `last_testout` and `short_testouts` go back to the record's "before", and
+    the grading that follows notes the sitting as it now stands (_note_testout_sat: in
+    `last_testout` and `short_testouts`, so its questions are still not asked again), as it
+    would have been noted had the answer been left out when it was first recorded. So it no longer counts
+    against the day or the wait (C413: it stayed counted, and the fresh test-out the
+    reply promised was refused). One that still counts is left as it is: it is counted
+    once, whatever a correction makes of its result.
+
+    Only while the row still names this test-out as its last, which is the case whenever
+    such a quiz can be corrected (_left_row_untouched), and while "before" is from before
+    the quiz: a correction made by an engine without this rule put the row as it stood
+    after the quiz there, and such a record's count stays.
+
+    `amend` asks this by both of its ways of putting a row back. A failed test-out that one
+    correction raised to a pass became a quiz on the row, so the next correction takes it
+    off with _restore, which puts back `quiz_ids` and leaves the day's count and
+    `last_testout` (they are not a quiz's to undo): when that correction leaves the
+    test-out too short, the sitting it once was goes back here, whole, as it does for one
+    that never passed (the review of C413 found the count left behind, and the fresh
+    test-out refused until tomorrow)."""
+    before = _part(quiz, cid).get("before")
+    row = store.row(state, cid)
+    if (not _testout_short(quiz) or not isinstance(before, dict)
+            or row.get("last_testout") != quiz["quiz_id"] or before.get("last_testout") == quiz["quiz_id"]):
+        return
+    for field in TESTOUT_SAT_FIELDS:
+        row[field] = copy.deepcopy(before.get(field))
+    store.set_row(state, cid, row)
+
+
+def _restore_mistakes(state, quiz: typed.QuizRecord, cid):
+    """Take back the mistakes a quiz added to a row. A failed test-out changed only those,
+    apart from the sitting itself (_note_testout_sat), which stays unless the correction
+    leaves it too short to count (_restore_testout_sat, called before this).
 
     The row as it then stands is the row before the quiz, and the record's "before" takes
     it whole: the quiz left nothing else on the row, so whatever happened to the row since
     the quiz was recorded (a placement given by another test-out, or taken back) is where
-    this grading starts from, and where a later correction puts the row back to."""
+    this grading starts from, and where a later correction puts the row back to. Of the
+    sitting itself (TESTOUT_SAT_FIELDS), which may still be on the row, "before" keeps
+    what it held: a later correction that leaves the test-out too short takes the
+    sitting off the row by it."""
     part = _part(quiz, cid)
     if not isinstance(part.get("after"), dict) or not isinstance(part.get("before"), dict):
         return
     _restore_mistakes_of(state, quiz["quiz_id"], cid, {"before": part["before"]["mistakes"],
                                                        "after": part["after"]["mistakes"]})
-    part["before"] = store.row(state, cid)
+    sat = {field: part["before"][field] for field in TESTOUT_SAT_FIELDS if part["before"].get(field) is not None}
+    part["before"] = {name: value for name, value in store.row(state, cid).items()
+                      if name not in TESTOUT_SAT_FIELDS}
+    part["before"].update(sat)
 
 
 def _restore_mistakes_of(state, quiz_id, cid, part):
@@ -3683,7 +4059,7 @@ def _restore_mistakes_of(state, quiz_id, cid, part):
     store.set_row(state, cid, row)
 
 
-def _restore(state, quiz, cid):
+def _restore(state, quiz: typed.QuizRecord, cid):
     """Put a concept's row back as it stood before the quiz.
 
     Kept as they are now, because they are not the quiz's to undo: lesson

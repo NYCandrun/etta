@@ -12,7 +12,8 @@
                                      save first if possible, then stop keeping the two in step
                                      (moves 4, 5 and 6)
     sync sitting-file                the work the record lacks, as a file to download (8.2)
-    sync adopt --file F [--choose C] bring a sitting file or an export back onto the record (7.4)
+    sync adopt --file F [--choose C] [--same-learner]
+                                     bring a sitting file or an export back onto the record (7.4)
     sync verify                      check every part of the record and its directory entry, list
                                      stray documents, and repair a damaged part this folder holds
                                      intact or a directory entry that is missing
@@ -47,7 +48,9 @@ Invariants to hold it to:
   - a command that needs the store returns a step, and the step says which command takes its
     outcome;
   - `sync link --record` and `sync adopt` join only after a comparison, and where the
-    comparison asks, only with the learner's choice; another learner's record is refused first;
+    comparison asks, only with the learner's choice; another learner's record is refused first,
+    and a sitting file that may be another learner's is taken only with `--same-learner`, which
+    this module never sets itself;
   - `sync unlink` removes .etta-sync/ only when every set-aside sitting is a sitting file in
     exports/ or has been moved there whole (_keep_set_aside), on a folder that is not linked
     as much as on a linked one; otherwise it stops with nothing removed and a linked folder
@@ -120,7 +123,8 @@ _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augu
 
 # What the last saved item was, by the kind of its event (for `sync unlink`'s words).
 _SAVED_ITEM = {"quiz_record": "the quiz recorded", "testout_failed": "the test-out recorded",
-               "quiz_amend": "the quiz corrected", "lesson_done": "the lesson finished", "note": "the note written",
+               "quiz_amend": "the quiz corrected", "lesson_done": "the lesson finished",
+               "lesson_notes": "the lesson page corrected", "note": "the note written",
                "setting": "the settings changed", "project_record": "the project reviewed",
                "placement": "the placement finished", "placement_skip": "the placement skipped"}
 
@@ -152,18 +156,6 @@ def _linked_home(home, what):
     not linked is an error."""
     home = _etta_home(home, what)
     return home, syncstate.require_link(home)
-
-
-def _only_sync_state(folder):
-    """Whether a folder is missing, empty, or holds nothing but .etta-sync/ (a copy whose load
-    stopped before any file was moved in)."""
-    try:
-        # (The lock a command holds in the folder while it runs is not a file of the learner's.)
-        return all(name in (syncids.SYNC_DIR, store.LOCK_FILE) for name in os.listdir(folder))
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
 
 
 def _check_slug(slug):
@@ -631,7 +623,7 @@ def link(home, slug, new=False, record=None, choose=None, surface=None, page_lin
     _check_link_options(home, new, record, choose, page_link)
     home = os.path.abspath(home)
     if not (os.path.isdir(home) and store.is_home(home)):
-        if record is not None and _only_sync_state(home):
+        if record is not None and sync.only_sync_state(home):
             return _copy_here(home, slug, record, choose, surface, page_link, now, cur)
         raise EttaError("E_NO_HOME", "There is no Etta record at %s to link." % home,
                         "Give the learner's Etta folder as --home; or, to put the shared record into a new folder "
@@ -1276,11 +1268,16 @@ def sitting_file(home, now=None):
 
 # --- sync adopt (section 7.4) ------------------------------------------------------------------------------
 
-def adopt(home, file, choose=None, surface=None, now=None, cur=None):
-    """`sync adopt --file F [--choose C]`: bring work back onto the shared record.
+def adopt(home, file, choose=None, surface=None, now=None, cur=None, same_learner=False):
+    """`sync adopt --file F [--choose C] [--same-learner]`: bring work back onto the shared record.
 
       a sitting file  its work is set aside and replayed on top of the record, then saved: the
-                      first step of `sync next --check` is returned
+                      first step of `sync next --check` is returned. A file that goes on from
+                      an event this folder's history does not hold may be another learner's
+                      (two records started in the same second have one record id): it is
+                      refused with E_SYNC_WRONG_RECORD and a question for the learner under
+                      "say", with nothing written, until the command is run again with
+                      `--same-learner`, which is the learner's own word that the file is theirs
       an export zip   of the same learner: compared and joined as section 1.4 says, with the
                       export in the place of the shared record. Where the learner must choose,
                       the choices are printed, each with the command to run, and nothing changes
@@ -1303,9 +1300,13 @@ def adopt(home, file, choose=None, surface=None, now=None, cur=None):
     if kind == KIND_SITTING:
         if choose is not None:
             raise _usage("--choose is for an export; a sitting file is always added on top of the record")
-        return _adopt_sitting(home, path, surface, now, cur)
+        return _adopt_sitting(home, path, same_learner, surface, now, cur)
     if kind != KIND_EXPORT:
         raise _not_adoptable(path)
+    if same_learner:
+        raise _usage("--same-learner is for a sitting file; an export holds its whole history, which is compared "
+                     "with this folder's",
+                     "Run the command again without --same-learner. Nothing was changed.")
     return _adopt_export(home, path, choose, surface, now, cur)
 
 
@@ -1325,11 +1326,12 @@ def _check_nothing_under_way(home):
                      "changed.")
 
 
-def _adopt_sitting(home, path, surface, now, cur):
+def _adopt_sitting(home, path, same_learner, surface, now, cur):
     """Bring a sitting file back: unpack it as a set-aside sitting, then begin `sync next
-    --check`, which replays it on top of the record and saves."""
+    --check`, which replays it on top of the record and saves. `same_learner` is passed on as
+    it was given: only the learner's answer makes it true (replayaside.read_sitting_file)."""
     aside = syncstate.new_aside_dir(home, now)
-    brought = replayaside.read_sitting_file(path, aside, home=home, now=now)
+    brought = replayaside.read_sitting_file(path, aside, home=home, now=now, same_learner=bool(same_learner))
     reply = sync.next_step(home=home, check=True, surface=surface, now=now, cur=cur)
     reply["adopted"] = {"kind": KIND_SITTING, "file": path, "events": brought.get("events")}
     return reply
@@ -1658,10 +1660,12 @@ def _check_record(home, link_data, progress, now):
 
 
 def _events_of(part):
-    """[(an event's number, whether it is a whole-state event)] of one unpacked history week."""
+    """[(an event's number, whether it is a whole-state event)] of one unpacked history week,
+    each as store.event_number gives it: a line that has lost its patch is no event here
+    either, and store.history_counts counts its number as a hole."""
     found = []
     for item in part["files"]:
-        found.extend((event["seq"], bool(event.get("full")))
+        found.extend(store.event_number(event)
                      for event in store.line_events(item["data"].split(b"\n")) if event is not None)
     return found
 
@@ -1669,8 +1673,9 @@ def _events_of(part):
 def _history_report(events, seq):
     """What the record's history holds, set against the record's last change `seq` (the head's):
     {"events", "short" (how many changes the newest event stops before the last one), "holes"
-    (numbers skipped between two events that are both there, from the last whole-state event
-    on, as store.check_history counts them)}. A history that starts late is not counted: a
+    (numbers skipped between two events that are both there, and the numbers of lines that
+    have lost their patch, from the last whole-state event on, as store.check_history counts
+    them)}. A history that starts late is not counted: a
     record whose early history was lost has one."""
     counts = store.history_counts(events, seq)
     return {"events": counts["events"], "short": max(0, seq - counts["newest"]), "holes": counts["holes"]}

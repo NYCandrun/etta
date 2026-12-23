@@ -62,7 +62,7 @@ of quiz. The helpers at the end are small and independent.
 import copy
 import math
 
-from . import clock
+from . import clock, curriculum
 from . import constants as C
 from . import mastery, placement, session, store
 from .errors import EttaError
@@ -365,7 +365,7 @@ def _placed_by(records, cur, row):
     if not title and cur.has(record.get("concept")):
         title = cur.meta(record["concept"])["title"]
     when = _day(record.get("date") or _date_of(source), weekday=False)
-    text = "the %s test-out" % title if title else "a test-out"
+    text = curriculum.the("%s test-out" % title) if title else "a test-out"
     return text + (" on %s" % when if when else "")
 
 
@@ -550,7 +550,7 @@ def _clear_with(state, cur, cid, pid, places):
     domain = cur.domain(pid)
     capstone = cur.capstone(domain)
     if capstone and domain != cur.domain(cid) and pid in _capstone_places(state, cur, capstone, places):
-        return "the %s test-out" % cur.meta(capstone)["title"]
+        return curriculum.the("%s test-out" % cur.meta(capstone)["title"])
     return "a lesson"
 
 
@@ -860,8 +860,9 @@ def _recent_transfer(records, row, cid):
     if row.get("last_testout"):
         ids.append(row["last_testout"])
     out = []
-    # Quiz ids begin q-YYYYMMDD-HHMMSS, so they sort by when the quiz was made.
-    for quiz_id in sorted(set(str(each) for each in ids), reverse=True):
+    # Quiz ids begin q-YYYYMMDD-HHMMSS, so they sort by when the quiz was made; the number
+    # a second quiz of the same second carries is read as a number (store.quiz_id_order).
+    for quiz_id in sorted(set(str(each) for each in ids), key=store.quiz_id_order, reverse=True):
         record = records.get(quiz_id)
         sheet = record.get("kind") in MULTI_CONCEPT_KINDS
         for question in record.get("questions") or []:

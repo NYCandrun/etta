@@ -16,7 +16,8 @@ Layout of an Etta home:
 
 How a change is saved (`commit`): the event is appended to history first, then
 the snapshot is replaced. Every event carries a patch, so the history alone can
-rebuild the state. That gives `load` four places to recover from, tried in
+rebuild the state (a line that has lost its patch is a hole in it: `_tells_its_change`).
+That gives `load` four places to recover from, tried in
 order: state.json, state.json.bak, the newest backup, the history. Whatever it
 starts from, `load` then replays any history events newer than the snapshot,
 which heals a crash that happened between the two writes.
@@ -83,7 +84,8 @@ record with `load`, change the state it was given in memory, and save it with
   the learner's files    save_quiz_record, write_text, remove_file
   files copied in whole  write_raw, remove_raw (the shared record and the import
                          only; never a tutor's own command)
-  an import in progress  begin_import, end_import (the import only)
+  an import in progress  begin_import, end_import, begin_import_journal, end_import_journal
+                         (the import only)
 
 Everything else reads. `probe` writes two test files and removes them again,
 and `writer` (or, outside it, a save) makes the lock file and removes it when it ends.
@@ -92,6 +94,8 @@ Two functions say what a folder holds without judging it: `check_history` (the
 history set against the record's last change) and `quiz_record_problem` (one
 quiz's record file). The export and `doctor` both decide through them
 (transfer.record_check), so they cannot disagree about whether a record is whole.
+A quiz record is read by one check, `quiz_record_fault`: `load_quiz_record` hands
+no reader a record that fails it, and `quiz_record_problem` calls such a file damage.
 
 What a reviewer should hold this module to:
 
@@ -149,8 +153,9 @@ import time
 import unicodedata
 import zlib
 from datetime import timedelta, timezone
+from typing import Callable, Dict, List, Optional, Set, Tuple, cast
 
-from . import clock, constants, partkeys, shape
+from . import clock, constants, partkeys, shape, typed
 from .errors import EttaError
 
 STATE_FILE = "state.json"
@@ -192,6 +197,14 @@ LOCK_ABANDONED_SECONDS = 60.0    # a lock older than this was left by a command 
 # until its own event is saved (begin_import, end_import). While it is there the folder holds
 # part of a record, and load refuses it. Like the lock file, it is never carried or exported.
 IMPORT_MARK_FILE = ".etta-importing"
+# The list an import keeps in the folder from before its first file arrives until its own event
+# is saved (begin_import_journal, end_import_journal): which export it is bringing in and which
+# of the learner's files it is the one to put there. A folder that holds it and no mark still
+# holds a record whole, and loads; the list is what lets a later import of another export take
+# those files out again. No other command removes a listed file: while the folder is fresh they
+# are refused, and in one that holds progress the list stops nothing and is itself removed
+# (transfer.beside_cut_import, transfer.end_cut_import). Never carried or exported.
+IMPORT_JOURNAL_FILE = ".etta-import-journal"
 QUIZ_LOOKBACK_DAYS = constants.QUIZ_LOOKBACK_DAYS     # quiz_ids_on: the days a record file is looked for by name
 # unseal: the most a sealed text may unpack to. A quiz's answer key is some tens of kilobytes;
 # a sealed text that unpacks past this was not written by seal, and is refused before it can
@@ -218,7 +231,7 @@ ROW_DEFAULTS = shape.row_defaults(shape.SPARSE)
 # the records already written: a load that finds no step fails. A step changes the state
 # only. A change to the history's or a quiz record's own form needs more than a step here.
 # Empty for now: format 2 is the oldest this skill reads, and the one it writes.
-UPGRADES = {}
+UPGRADES: Dict[int, Callable[[dict], None]] = {}
 
 # These three are carried by the event itself (seq, at) or derived, so they
 # never appear in a patch.
@@ -598,10 +611,10 @@ def merge_mistakes(new, old):
     fresh = [dict(m) for m in new if isinstance(m, dict)]
     out, index = [], {}
     for mistake in fresh + [dict(m) for m in old if isinstance(m, dict)]:
-        key = _mistake_key(mistake)
+        key = mistake_key(mistake)
         if key in index:
             kept = out[index[key]]
-            kept["count"] = _seen(kept) + _seen(mistake)
+            kept["count"] = mistake_count(kept) + mistake_count(mistake)
             also = list(kept.get("also") or []) + mistake_sources(mistake)
             if also:
                 kept["also"] = also
@@ -621,17 +634,18 @@ def mistake_sources(mistake):
     return ([shown] if shown else []) + list(mistake.get("also") or [])
 
 
-def _mistake_key(mistake):
+def mistake_key(mistake):
     """What makes two stored mistakes the same entry: their error pattern, compared without
     regard to case, spacing or underscores; a mistake with no pattern is only the same as itself
-    (its question and date)."""
+    (its question and date). The one place that says so: merge_mistakes counts by it, and the
+    quiz flow finds by it the entry a correction takes an answer off."""
     pattern = " ".join(str(mistake.get("pattern") or "").replace("_", " ").lower().split())
     return ("pattern", pattern) if pattern else ("question", mistake.get("q"), mistake.get("date"))
 
 
-def _seen(mistake):
+def mistake_count(mistake):
     """How many times a stored mistake's pattern has been seen: its "count" when that is a
-    whole number above 0, else 1."""
+    whole number above 0, else 1. The one place that says so, as mistake_key is."""
     count = mistake.get("count")
     return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
 
@@ -692,17 +706,53 @@ def load(home, finishing_import=False):
 def _refuse_unfinished_import(home):
     """E_IMPORT_UNFINISHED when an import into this folder began and did not end (its process
     was killed, or a write failed partway). The folder then holds part of the record it had or
-    part of the imported one, and whatever of it opens would pass for the whole record."""
+    part of the imported one, and whatever of it opens would pass for the whole record.
+
+    The advice is to run the import again in this folder with the same file, where that can
+    work: the import takes only the export the mark names by its digest ("archive", from 1.16;
+    transfer._cut_import), and only beside a list that agrees with the mark or beside none
+    (_import_list_agrees). A mark that names no export, as a version before 1.16 wrote it or
+    one that cannot be read, lets no export in, and neither does a list that cannot be read
+    or is of another export: there only the new folder is advised."""
     note = unfinished_import(home)
     if note is None:
         return
     name = note.get("file")
     what = "The import of %s" % name if isinstance(name, str) and name else "An import"
+    digest = note.get("archive")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest, re.A):
+        fix = ("Run init on a new, empty folder and import the export file there. The import cannot be "
+               "finished in this folder: the note it left (%s) does not say which export file it was (a "
+               "version of Etta before 1.16 wrote it, or it cannot be read). Do not study in this folder. "
+               "The export file itself is unchanged." % IMPORT_MARK_FILE)
+    elif not _import_list_agrees(home, digest):
+        fix = ("Run init on a new, empty folder and import the export file there. The import cannot be "
+               "finished in this folder: the list it kept of its files (%s) cannot be read or is of another "
+               "export file than the note it left (%s) names. Do not study in this folder. The export file "
+               "itself is unchanged." % (IMPORT_JOURNAL_FILE, IMPORT_MARK_FILE))
+    else:
+        fix = ("Run the import again in this folder with the same export file (import <file> --apply): "
+               "it starts over and finishes. Or run init on a new, empty folder and import the file "
+               "there. Do not study in this folder until then. The export file itself is unchanged.")
     raise EttaError("E_IMPORT_UNFINISHED",
-                    "%s into this folder was cut short, so the folder holds only part of a record." % what,
-                    "Run the import again in this folder with the same export file (import <file> --apply): "
-                    "it starts over and finishes. Or run init on a new, empty folder and import the file "
-                    "there. Do not study in this folder until then. The export file itself is unchanged.")
+                    "%s into this folder was cut short, so the folder holds only part of a record." % what, fix)
+
+
+def _import_list_agrees(home, digest):
+    """Whether the list beside the mark of a cut import lets the import of the export `digest`
+    go on: there is no list (a working copy made without it), or it reads as one this version
+    wrote and is of that same export. This is how transfer._journal_files reads a list, less
+    its rules for each path (a list whose paths were altered by hand is refused by the import
+    alone)."""
+    journal = import_journal(home)
+    if journal is None:
+        return True
+    files = journal.get("files")
+    return (journal.get("archive") == digest and isinstance(files, list)
+            and isinstance(_as_dict(journal.get("learner")).get("created_at"), str)
+            and all(isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                    and isinstance(entry.get("sha256"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"], re.A) is not None for entry in files))
 
 
 def _restore_missing_marker(home, marker_path):
@@ -863,7 +913,7 @@ def rebuild(home):
 def _rebuilt(home):
     """rebuild, in the data format the history itself is in: for `load`, which takes the
     starting point of the next save's patch before it runs the steps of UPGRADES."""
-    events, _ = _read_history(home)
+    events, highest = _read_history(home)
     if not events:
         raise EttaError("E_STATE_UNRECOVERABLE",
                         "state.json, its backups and the history log are all missing or damaged.",
@@ -871,7 +921,13 @@ def _rebuilt(home):
                         "state.json.bak and backups/ if present) into it and run the command again; "
                         "never init over an existing record. Otherwise restore the Etta folder from "
                         "the learner's own backup or an export file.")
-    return _state_from(events)
+    state = _state_from(events)
+    if highest > state["seq"]:
+        # The newest lines carry a number and no patch (_tells_its_change): what they changed is
+        # lost to the history, and their numbers are taken, so the next save goes after them.
+        state["_log_missing"] = int(state.get("_log_missing") or 0) + highest - state["seq"]
+        state["seq"] = highest
+    return state
 
 
 def _state_from(events):
@@ -1124,19 +1180,33 @@ def line_events(lines):
         yield event if isinstance(event, dict) and type(event.get("seq")) is int else None
 
 
+def _tells_its_change(event):
+    """Whether a history event says what it changed: it carries a patch. Every event the
+    engine writes does, one that changes no section too (_save_held, _log_curriculum_upgrade;
+    shape.EVENT). A line that reads, carries its number and has no patch is damage: its number
+    is taken (no save uses it again), and the change it recorded is lost to the history.
+
+    The one rule for it. Whatever folds events into a state leaves such a line out
+    (_read_history, _read_tail), so it is a hole to `load`, to a rebuild and to state_before;
+    check_history counts it as a hole; and what goes by an event's number alone still sees it
+    (_last_logged_seq, repeated_seqs)."""
+    return isinstance(event.get("patch"), dict)
+
+
 def check_history(home, seq):
     """What this folder's history log holds, set against the record's last change `seq`
     (state["seq"]). It reads every day file and changes nothing.
 
-    {"events": the lines that read as events,
-     "unreadable_lines": the lines that do not. A save cut off while it wrote its line leaves
-                         one, and the next save uses the number again, so such a line alone
-                         does not mean that anything is missing,
+    {"events": the lines that read as events and say what they changed (_tells_its_change),
+     "unreadable_lines": the lines that do not read. A save cut off while it wrote its line
+                         leaves one, and the next save uses the number again, so such a line
+                         alone does not mean that anything is missing,
      "missing": how many of the changes 0 to `seq` have no event here: a history that starts
                 late or stops early (a working copy holds part of it), and holes,
-     "holes": how many numbers are skipped between two events that are both here, from the
-              last whole-state ("full") event on. That is damage, not a partial copy: a line
-              was lost or cut from the middle of the log.}
+     "holes": how many changes are lost between lines that are here, from the last whole-state
+              ("full") event on: the numbers skipped between two events, and the numbers of
+              the lines that carry a number and no patch, the newest line included. That is
+              damage, not a partial copy: a line was lost, cut or changed.}
 
     `rebuild` asks another question (can this history rebuild the record: _missing_events),
     and so ignores everything before the last whole-state event; "missing" does not.
@@ -1161,24 +1231,38 @@ def history_holes(home):
 
 def _event_numbers(home):
     """([(seq, whether a whole-state event)] of every history line that reads as an event, in
-    seq order, how many lines do not read)."""
+    seq order, how many lines do not read), each as event_number gives it."""
     events, unreadable = [], 0
     for path in _history_files(home):
         for event in _lines_in(path):
             if event is None:
                 unreadable += 1
             else:
-                events.append((event["seq"], bool(event.get("full"))))
+                events.append(event_number(event))
     events.sort(key=lambda event: event[0])
     return events, unreadable
 
 
+def event_number(event):
+    """(seq, whether a whole-state event) of one history line that reads as an event, as
+    history_counts takes it. A line that carries its number and no patch (_tells_its_change)
+    has None in place of the flag: the number is taken, and it is not an event. The one place
+    that says so, for a folder's day files and for the history parts of the shared record."""
+    return event["seq"], bool(event.get("full")) if _tells_its_change(event) else None
+
+
 def _holes_in(events):
-    """[[first number skipped, last]] between each two neighbors of `events` (_event_numbers),
-    from the last whole-state event on."""
+    """[[first number lost, last]] of each run of changes that `events` (_event_numbers, in seq
+    order) does not tell, from the last whole-state event on: the numbers skipped between two
+    neighbors, and the numbers of the lines that carry a number and no patch (None for the
+    flag), the newest line included."""
     start = max([index for index, (_, full) in enumerate(events) if full], default=0)
-    return [[before[0] + 1, after[0] - 1] for before, after in zip(events[start:], events[start + 1:])
-            if after[0] - before[0] > 1]
+    span = events[start:]
+    if not span:
+        return []
+    told = sorted(set(number for number, full in span if full is not None))
+    edges = [span[0][0] - 1] + told + [span[-1][0] + 1]
+    return [[before + 1, after - 1] for before, after in zip(edges, edges[1:]) if after - before > 1]
 
 
 def history_counts(events, seq):
@@ -1188,24 +1272,31 @@ def history_counts(events, seq):
     The same counting serves a folder's day files and the history parts of the shared record."""
     events = sorted(events, key=lambda event: event[0])
     last = seq if type(seq) is int else -1
-    held = set(number for number, _ in events if 0 <= number <= last)
+    # A line without its patch (None for the flag: _event_numbers) is no event: its change is missing.
+    told = [number for number, full in events if full is not None]
+    held = set(number for number in told if 0 <= number <= last)
     holes = sum(end - first + 1 for first, end in _holes_in(events))
-    return {"events": len(events), "missing": last + 1 - len(held), "holes": holes,
+    return {"events": len(told), "missing": last + 1 - len(held), "holes": holes,
             "newest": events[-1][0] if events else -1}
 
 
 def _read_history(home):
-    """Returns (every event in seq order, highest seq seen; -1 if there are none)."""
-    events = []
+    """Returns (every event that says what it changed, in seq order; the highest seq any line
+    carries, -1 if there are none). A line without its patch is left out of the events
+    (_tells_its_change), and its number still counts toward the highest."""
+    events, highest = [], -1
     for path in _history_files(home):
-        events.extend(_events_in(path))
-    highest = max([e["seq"] for e in events], default=-1)
+        for event in _events_in(path):
+            highest = max(highest, event["seq"])
+            if _tells_its_change(event):
+                events.append(event)
     events.sort(key=lambda e: e["seq"])
     return events, highest
 
 
 def _read_tail(home, newer_than, snapshot_mtime):
-    """Events after seq `newer_than` that a snapshot may lack: (events in seq order, highest seq seen).
+    """Events after seq `newer_than` that a snapshot may lack: (events in seq order, highest seq
+    seen, on any line that carries one).
 
     Reads the newest TAIL_SCAN_DAY_FILES day files and any day file modified after
     the snapshot was written (`snapshot_mtime`; None reads them all). Events are
@@ -1226,7 +1317,8 @@ def _read_tail(home, newer_than, snapshot_mtime):
             continue
         for event in _events_in(path):
             highest = max(highest, event["seq"])
-            if event["seq"] > newer_than:
+            # A line without its patch is no event to fold in: it leaves a hole (_tells_its_change).
+            if event["seq"] > newer_than and _tells_its_change(event):
                 events.append(event)
     events.sort(key=lambda e: e["seq"])
     return events, highest
@@ -1386,7 +1478,7 @@ def commit(home, state, event_type, payload, now=None):
 
 # The replays under way, innermost last: (the original time, the original event's origin
 # or None, the original quiz id or None) of each (see replay_origin).
-_REPLAY_ORIGIN = []
+_REPLAY_ORIGIN: List[Tuple[str, Optional[str], Optional[str]]] = []
 
 
 @contextlib.contextmanager
@@ -1562,13 +1654,17 @@ def _refuse_wrong_kinds(state):
     and the save goes on, since the learner's next change may be the one that sets it right.
     That holds wherever the value now stands in its row or its section (_whatever_its_place):
     a quiz puts its entry first in a row's "recent", so the entries already there move along
-    by one, and it may keep the list as it stood in the row's "recent_at_day_start"."""
-    found = wrong_kinds(state)
+    by one, and it may keep the list as it stood in the row's "recent_at_day_start".
+
+    "Already in the record" means the same value, not one that a sentence names in the same
+    words (_the_value_itself): a change from one wrong table to another is this change's doing."""
+    found = shape.wrong_values(_without_transient(state))
     if not found:
         return
     base = state.get("_base")
-    known = {_whatever_its_place(problem) for problem in wrong_kinds(base)} if isinstance(base, dict) else ()
-    new = [problem for problem in found if _whatever_its_place(problem) not in known]
+    known = ({_the_value_itself(problem, value) for problem, value in shape.wrong_values(_without_transient(base))}
+             if isinstance(base, dict) else ())
+    new = [problem for problem, value in found if _the_value_itself(problem, value) not in known]
     if not new:
         return
     more = len(new) - WRONG_KINDS_NAMED
@@ -1576,6 +1672,18 @@ def _refuse_wrong_kinds(state):
                     "The change to be saved puts the wrong kind of value in the record: %s%s."
                     % ("; ".join(new[:WRONG_KINDS_NAMED]), "; and %d more" % more if more > 0 else ""),
                     "This is a bug in the skill's scripts. Nothing was written.")
+
+
+def _the_value_itself(problem, value):
+    """What tells one wrong value of a record from another, for _refuse_wrong_kinds: where it
+    stands and what belongs there (_whatever_its_place), and the value in full. The sentence
+    alone does not: shape names every table "a table", every list "a list", and a long text
+    by its first characters. The value is written as JSON so that 1, 1.0 and true differ."""
+    try:
+        told = json.dumps(value, sort_keys=True, default=repr)
+    except (TypeError, ValueError):     # nothing JSON could have given: this save put it there
+        told = repr(value)
+    return _whatever_its_place(problem), told
 
 
 def _whatever_its_place(problem):
@@ -1599,7 +1707,7 @@ def _save(home, state, event_type, payload, now):
 
 
 # What this process wrote in the lock file of each folder it holds for a whole command (writer).
-_HELD_LOCKS = set()
+_HELD_LOCKS: Set[bytes] = set()
 
 
 @contextlib.contextmanager
@@ -1883,7 +1991,10 @@ def _save_held(home, state, event_type, payload, now, origin=None):
     writes, in this order: the event's line is appended to the history; the safety copies are
     kept (best effort); state.json is replaced, and read back. The appended line is the point
     of no return: from then on the change is saved, and if a later write fails the next load
-    replays the line onto the older snapshot."""
+    replays the line onto the older snapshot. The state is marked as saved ("_saved_seq") as
+    soon as the line is written, so an error from a later step says so (_failed_after_save).
+    A line the folder refuses has saved nothing; when the folder reports a failure, the day
+    file is read back, and the line counts as written only if it is there whole (_holds_event)."""
     snapshot = copy.deepcopy(_without_transient(state))
     try:
         snapshot["checksum"] = checksum(snapshot)
@@ -1924,12 +2035,27 @@ def _save_held(home, state, event_type, payload, now, origin=None):
     _warn_if_day_file_is_new(home, state, snapshot, history_rel)
     _refuse_if_logged(home, snapshot["seq"])
     # Nothing has been written so far. The history line goes first and is the point of no return.
+    history_path = os.path.join(home, history_rel)
     try:
-        _append_line(os.path.join(home, history_rel), line)
+        _append_line(history_path, line)
+    except OSError as exc:
+        # The folder may have taken none of the line, part of it, or all of it before it
+        # reported the failure, so the day file is read back. Only a line that is there whole
+        # is an event to the next load; anything less has saved nothing.
+        if not _holds_event(history_path, event):
+            raise _write_failed(exc)
+        state["_saved_seq"] = snapshot["seq"]
+        raise _failed_after_save("the folder reported an error as its line was written to %s (%s), and the "
+                                 "line is there whole" % (history_rel, exc))
+    # A working key, never saved: this command has saved a change, and which one. It is set
+    # here, as soon as the line is written, so that an error from any later step of this save
+    # or of the command can say that the work itself is in the record.
+    state["_saved_seq"] = snapshot["seq"]
+    try:
         not_kept = _keep_safety_copies(home, local_date, data)
         _write_file(state_path, data)
     except OSError as exc:
-        raise _write_failed(exc)
+        raise _failed_after_save("state.json could not be written: %s" % exc)
     if not_kept:
         # The save stands without them, but nobody should rely on a copy that is not there.
         state.setdefault("_warnings", []).append(
@@ -1938,13 +2064,10 @@ def _save_held(home, state, event_type, payload, now, origin=None):
             % "; ".join("%s (%s)" % item for item in not_kept))
     written = _read_snapshot(state_path)
     if written is None or written["checksum"] != snapshot["checksum"]:
-        raise _write_failed("state.json did not read back as it was written")
+        raise _failed_after_save("state.json did not read back as it was written")
 
     state["_base"] = snapshot
     state.pop("_history_behind", None)
-    # A working key, never saved: this command has saved a change, and which one. If the
-    # command fails later on, its error can then say that the work itself is in the record.
-    state["_saved_seq"] = snapshot["seq"]
     written = [history_rel, STATE_FILE]
     if state.pop("_format_raised", None):
         # This save wrote what the steps of UPGRADES changed: the marker follows the state.
@@ -2031,6 +2154,25 @@ def _write_failed(detail):
     return EttaError("E_WRITE_FAILED", "Could not save to the learner's folder: %s" % detail,
                      "Check the folder is still connected and writable, then run `status` before "
                      "repeating the last step: a change already in the history log is restored on the next load.")
+
+
+def _failed_after_save(what):
+    """The E_WRITE_FAILED error for a save that the folder stopped after its history line was
+    written (_save_held). The change is saved then, and the caller has marked it
+    ("_saved_seq"), so the reply carries "saved": true; `what` says which later step failed."""
+    return EttaError("E_WRITE_FAILED", "The change is saved, in the history log, but %s." % what,
+                     "The learner's record holds this change (\"saved\": true): the next load restores it "
+                     "from the history log. Check the folder is still connected and writable, then run "
+                     "`status` and read back what was saved before you repeat anything.")
+
+
+def _holds_event(path, event):
+    """Whether the day file at `path` holds `event` as a whole line: one that reads as an event
+    with its seq and its origin. Asked only when the folder reported a failure while that line
+    was being appended. A file that cannot be read gives no: the error then does not say
+    saved, and its advice (run `status`) shows what the next load finds."""
+    return any(found["seq"] == event["seq"] and found.get("origin") == event["origin"]
+               for found in _events_in(path))
 
 
 def _keep_safety_copies(home, local_date, new_data):
@@ -2326,13 +2468,13 @@ def unseal(text):
                         "Discard it with `quiz discard` and write a fresh quiz.")
 
 
-def quiz_record_bytes(record):
+def quiz_record_bytes(record: typed.QuizRecord) -> bytes:
     """The bytes save_quiz_record writes for this record: for telling, before anything is
     written, whether a file already in the folder holds the same record."""
     return _pretty_json(record)
 
 
-def save_quiz_record(home, record):
+def save_quiz_record(home, record: typed.QuizRecord):
     """Write quizzes/YYYY-MM/<quiz_id>.json. Returns the relative paths written."""
     rel = _quiz_record_path(record.get("quiz_id"))
     try:
@@ -2342,8 +2484,26 @@ def save_quiz_record(home, record):
     return [rel]
 
 
+def quiz_id_order(quiz_id):
+    """The key that sorts quiz ids into the order their quizzes were opened.
+
+    An id is q-<date>-<time>-<name>, and a quiz opened in the second of a recorded one with
+    the same name gets that id with a number after it: "-2", then "-3" (quizflow._new_quiz_id).
+    The date and time have a fixed width, so the ids of different seconds sort as text. The
+    number does not: as text "...-trig_001-10" comes before "...-trig_001-2", and as file
+    names "...-trig_001-2.json" comes before "...-trig_001.json". So the key is the id
+    without its number, then the number (1 for the id that has none). Two quizzes with
+    different names opened in one second come out in the order of their names: their ids do
+    not say which was first (quiz_ids_on asks the history for that)."""
+    head, dash, last = quiz_id.rpartition("-")
+    if dash and head.count("-") >= 3 and last.isascii() and last.isdigit():
+        return (head, int(last))
+    return (quiz_id, 1)
+
+
 def quiz_ids_on(home, day):
-    """Ids of the quizzes recorded on the local day `day` (a date), in the order they were opened.
+    """Ids of the quizzes recorded on the local day `day` (a date), in the order they were
+    opened (quiz_id_order).
 
     An id carries the day its quiz was opened, and a quiz may be recorded on a later day (a
     sitting that runs past midnight, answers judged at the next sitting). So the quizzes
@@ -2355,11 +2515,23 @@ def quiz_ids_on(home, day):
     after it was opened. One opened before the days read above is found through the history:
     the day's own recording events name it (_recorded_in_history; a placement check is found
     by its id, since its event names no quiz), and its record's "date" decides in the same way.
+
+    The order is the ids' (quiz_id_order): by the second the quiz was opened in, and then by
+    the number a second quiz with the same id carries. Quizzes with different names opened in
+    one second (a sitting replayed just before midnight stamps all its events in one) are
+    told apart by the day's recording events: one quiz is open at a time, so the order they
+    were recorded in, which is their events' sequence numbers', is the order they were opened in.
     """
     wanted = day.isoformat()
     first_read = (day - timedelta(days=QUIZ_LOOKBACK_DAYS)).strftime("q-%Y%m%d-")
+    seqs = _recorded_in_history(home, wanted)
+
+    def order(quiz_id):
+        seq = seqs.get(quiz_id)
+        known = type(seq) is int
+        return (quiz_id[:len("q-YYYYMMDD-HHMMSS")], not known, seq if known else 0, quiz_id_order(quiz_id))
     out = []
-    for quiz_id in sorted(_recorded_in_history(home, wanted)):
+    for quiz_id in sorted(seqs, key=order):
         if quiz_id[:len(first_read)] >= first_read:
             continue            # opened on one of the days read below
         record = _read_json(os.path.join(home, _quiz_record_path(quiz_id)))
@@ -2370,13 +2542,15 @@ def quiz_ids_on(home, day):
         stamp = opened.strftime("%Y%m%d")
         folder = os.path.join(home, QUIZZES_DIR, "%s-%s" % (stamp[:4], stamp[4:6]))
         try:
-            names = sorted(os.listdir(folder))
+            names = os.listdir(folder)
         except OSError:
             continue
-        for name in names:
-            quiz_id = name[:-len(".json")]
-            if not (name.endswith(".json") and quiz_id.startswith("q-%s-" % stamp) and _QUIZ_ID.match(quiz_id)):
-                continue
+        ids = [name[:-len(".json")] for name in names if name.endswith(".json")]
+        # By the ids, not by the file names: ".json" sorts after the "-2" of a second quiz (C419).
+        for quiz_id in sorted((quiz_id for quiz_id in ids
+                               if quiz_id.startswith("q-%s-" % stamp) and _QUIZ_ID.match(quiz_id)),
+                              key=order):
+            name = quiz_id + ".json"
             record = _read_json(os.path.join(folder, name))
             recorded = record.get("date") if isinstance(record, dict) else None
             if (recorded if isinstance(recorded, str) else opened.isoformat()) == wanted:
@@ -2385,15 +2559,17 @@ def quiz_ids_on(home, day):
 
 
 def _recorded_in_history(home, wanted):
-    """The ids of the quizzes that this home's own recording events (RECORDING_EVENTS) dated
-    `wanted` ("YYYY-MM-DD") name. An event is in the day file of its own date, or in a later
-    one when the learner's date moved back (_day_file), so the day files before that date are
-    not read: for today that is one small file.
+    """{quiz id: the sequence number of its recording event} for the quizzes that this home's
+    own recording events (RECORDING_EVENTS) dated `wanted` ("YYYY-MM-DD") name. An event is
+    in the day file of its own date, or in a later one when the learner's date moved back
+    (_day_file), so the day files before that date are not read: for today that is one small
+    file.
 
     A "placement" event records a placement check and is the one recording event that does
-    not name its quiz. When the day holds one, every placement check on record is returned:
-    `quiz_ids_on` keeps the one whose record is dated that day."""
-    ids, placed = set(), False
+    not name its quiz. When the day holds one, every placement check on record is returned,
+    with no sequence number (None): `quiz_ids_on` keeps the one whose record is dated that
+    day."""
+    ids, placed = {}, False
     for path in _history_files(home):
         name = os.path.basename(path)
         if _DAY_FILE.match(name) and name[:len(wanted)] < wanted:
@@ -2404,9 +2580,10 @@ def _recorded_in_history(home, wanted):
             placed = placed or event.get("type") == "placement"
             quiz_id = _as_dict(event.get("payload")).get("quiz_id")
             if event.get("type") in RECORDING_EVENTS and isinstance(quiz_id, str) and _QUIZ_ID.match(quiz_id):
-                ids.add(quiz_id)
+                ids.setdefault(quiz_id, event.get("seq"))
     if placed:
-        ids.update(_placement_record_ids(home))
+        for quiz_id in _placement_record_ids(home):
+            ids.setdefault(quiz_id, None)
     return ids
 
 
@@ -2430,30 +2607,109 @@ def _names_in(folder):
         return []
 
 
-def load_quiz_record(home, quiz_id):
-    """A recorded quiz by its id, or E_UNKNOWN_QUIZ when this folder holds no readable record of it."""
-    record = _read_json(os.path.join(home, _quiz_record_path(quiz_id)))
-    if not isinstance(record, dict):
+def load_quiz_record(home, quiz_id) -> typed.QuizRecord:
+    """A recorded quiz by its id, or E_UNKNOWN_QUIZ when this folder holds no readable record of
+    it: no file (the message says so, and names the file to copy in), or a file that does not
+    pass the one read check (quiz_record_fault: the message says the record is damaged, names
+    the file and what is wrong with it, and the fix says where a good copy may be). So a
+    reader never meets a record that lacks what it reads, and never another quiz's."""
+    rel = _quiz_record_path(quiz_id)
+    path = os.path.join(home, rel)
+    record = _read_json(path)
+    fault = quiz_record_fault(record, quiz_id)
+    if fault is None:
+        return cast(typed.QuizRecord, record)
+    if not os.path.lexists(path):
         raise EttaError("E_UNKNOWN_QUIZ", "No recorded quiz with the id %s in this folder." % quiz_id,
                         "Use the quiz_id returned by `quiz record`; if you are working on a copy, copy "
-                        "that quiz's record (%s) from the learner's folder first." % _quiz_record_path(quiz_id))
-    return record
+                        "that quiz's record (%s) from the learner's folder first." % rel)
+    raise EttaError("E_UNKNOWN_QUIZ",
+                    "The record of the quiz %s in this folder (%s) is damaged: %s." % (quiz_id, rel, fault),
+                    "Put a good copy of that one file in its place, from an earlier complete export (unzip "
+                    "the export and copy the file) or from another device, then run doctor. Until then "
+                    "this quiz cannot be reviewed or corrected; the learner's progress and schedule are "
+                    "not affected. Do not edit the file by hand. Nothing was changed.")
+
+
+# What every reader of a quiz record takes for granted before it says anything of the quiz:
+# these fields, each holding this kind of value (typed.QuizRecord declares the whole record,
+# for a reader of the code; this is the part that is checked when a file is read). The log
+# is not among them: quizlog alone reads it, and says by its own rule when a record has
+# lost it (quizlog.has_log), which stops a correction and a replay and nothing else.
+_QUIZ_RECORD_NEEDS = (("kind", str), ("title", str), ("date", str), ("questions", list), ("results", list),
+                      ("score", dict), ("passed", bool), ("review", list))
+_QUIZ_SCORE_NUMBERS = ("correct", "total", "percent")
+
+
+def quiz_record_fault(record, quiz_id):
+    """What stops `record` (what the record file of the quiz `quiz_id` holds, as JSON gave it)
+    from being read as that quiz's record: a few words for a message, or None when nothing does.
+
+    The one minimum read check of a quiz record. load_quiz_record refuses a record that fails
+    it, so `quiz review`, a correction, the brief, the day's summary and the replay never
+    work with one; quiz_record_problem calls it damage, so `doctor` says unhealthy and an
+    export is not complete (transfer.record_check), and a save to the shared record holds
+    its week back (syncsave.kept_shared).
+
+    Checked: the record is a JSON object that names this quiz; it holds the fields of
+    _QUIZ_RECORD_NEEDS, each of its kind; the score holds its three whole numbers, and they
+    do not contradict one another (from 0 to the total right, and a percent within one of
+    what those two give); every question has an id; every result has a verdict and a score
+    and names a question of the record (the readers pair them by id); every entry of the
+    review is an object. A field that is not named here is not looked at, so a field a newer
+    engine adds, and the fields only some quizzes hold, pass.
+
+    Not checked, on purpose: anything the engine would have to work out again to know. A
+    score that is not the one the results give, a "passed" that the score does not earn and
+    a question without its key still read: that is the grading's rule, and this is no second
+    copy of it. A hand-edited file that still reads is an accepted limit (ARCHITECTURE.md,
+    section 7)."""
+    if not isinstance(record, dict):
+        return "the file is cut short or does not hold a quiz record"
+    if record.get("quiz_id") != quiz_id:
+        return "it does not name this quiz: it holds another quiz's record, or no quiz's"
+    for name, kind in _QUIZ_RECORD_NEEDS:
+        if name not in record:
+            return 'its "%s" is missing' % name
+        if not isinstance(record[name], kind):
+            return 'its "%s" holds the wrong kind of value' % name
+    numbers = [record["score"].get(name) for name in _QUIZ_SCORE_NUMBERS]
+    if any(type(number) is not int for number in numbers):
+        return 'its "score" does not hold three whole numbers ("correct", "total" and "percent")'
+    correct, total, percent = numbers
+    if not (0 <= correct <= total and 0 <= percent <= 100 and abs(percent * total - 100 * correct) <= total):
+        return 'the numbers of its "score" contradict one another'
+    ids = set()
+    for question in record["questions"]:
+        if not isinstance(question, dict) or not isinstance(question.get("id"), str):
+            return 'an entry of its "questions" is not a question with an id'
+        ids.add(question["id"])
+    for result in record["results"]:
+        if not isinstance(result, dict) or result.get("id") not in ids:
+            return 'an entry of its "results" names no question of the quiz'
+        score = result.get("score", "")
+        if not isinstance(result.get("verdict"), str) or isinstance(score, bool) \
+                or not (score is None or isinstance(score, (int, float))):
+            return 'an entry of its "results" lacks its verdict or its score'
+    if not all(isinstance(entry, dict) for entry in record["review"]):
+        return 'an entry of its "review" is not an entry for a question'
+    return None
 
 
 def quiz_record_problem(home, quiz_id):
     """What is wrong with this folder's record of a quiz: None when it is here and reads as
     that quiz's record; "missing" when there is no such file (a working copy holds only the
     records it needs, so that alone is not damage); "unreadable" when the file is here and
-    is not a JSON object whose "quiz_id" is this id (cut short, damaged, or another quiz's).
-    Something that is not a quiz id has no record: "missing"."""
+    does not pass the one read check, quiz_record_fault (cut short, damaged, another quiz's,
+    or without a field its readers use). Something that is not a quiz id has no record:
+    "missing"."""
     try:
         path = os.path.join(home, _quiz_record_path(quiz_id))
     except EttaError:
         return "missing"
     if not os.path.lexists(path):
         return "missing"
-    record = _read_json(path)
-    return None if isinstance(record, dict) and record.get("quiz_id") == quiz_id else "unreadable"
+    return None if quiz_record_fault(_read_json(path), quiz_id) is None else "unreadable"
 
 
 def quiz_ids_held(home):
@@ -2645,11 +2901,42 @@ def _keep_one_leftover(tmp, fixed):
 
 # --- an import in progress ----------------------------------------------------------------
 
+def begin_import_journal(home, journal):
+    """Keep the list of an import that is about to write its first file: write
+    .etta-import-journal, with `journal` in it (transfer._journal_for: the export's file name,
+    the digest that tells this export from every other, its learner, and the learner's files
+    the import is the one to put in the folder, each with its SHA-256). The import calls this
+    before any file of the export arrives, and end_import_journal once its own event is saved.
+    The folder loads as before while only the list is there."""
+    try:
+        _write_file(os.path.join(home, IMPORT_JOURNAL_FILE),
+                    _pretty_json(dict(journal, app="Etta", kind="import-journal")))
+    except OSError as exc:
+        raise _write_failed(exc)
+
+
+def import_journal(home):
+    """The list begin_import_journal left in the folder, or None when there is none. A list that
+    cannot be read gives an empty dict: the file being there says that an import began."""
+    path = os.path.join(home, IMPORT_JOURNAL_FILE)
+    if not os.path.lexists(path):
+        return None
+    return _as_dict(_read_json(path))
+
+
+def end_import_journal(home):
+    """Remove .etta-import-journal. Returns [its name], or [] when there was none;
+    E_WRITE_FAILED when the folder refuses."""
+    return _delete(home, IMPORT_JOURNAL_FILE, None)
+
+
 def begin_import(home, note):
     """Mark the folder as holding an import in progress: write .etta-importing, with `note` in
-    it (a dict of plain values: the export's file name under "file", which the refusal then
-    names, and the moment its learner's record began under "created_at", by which a later
-    import tells another learner's export from this one). The import calls this just before
+    it (the export's file name under "file", which the refusal then names; the moment its
+    learner's record began under "created_at"; from 1.16 the digest that tells this export
+    from every other under "archive", by which the import run again is known to be of the
+    same file, and under "own_history" the SHA-256 of each history file the fresh folder held
+    of its own when the mark was written). The import calls this just before
     it removes the folder's own record, and end_import once its own event is saved. Until
     then load refuses the folder."""
     try:

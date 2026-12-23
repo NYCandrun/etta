@@ -5,7 +5,8 @@ Port of the desktop app's `grading/mod.rs`, in two steps:
 1. `grade_objective` checks multiple-choice and fill-in-the-blank answers
    against the answer key. A typed answer the checker cannot read comes back
    "uncertain" rather than wrong, and so does one that equals the key in value
-   but only writes back an expression the prompt shows (`restates_prompt`).
+   but only writes back an expression the prompt shows, in parentheses or not
+   (`restates_prompt`).
 2. `apply_judgment` merges in the tutor's judgment: a score for free
    responses, a decision on "uncertain" answers, and (only in the learner's
    favor) an override when the key was wrong or the answer was equivalent.
@@ -43,9 +44,11 @@ Reading order: `grade_objective` and its two graders; `judgment_problem`, then
 `apply_judgment` with `_override_to_correct` and `lowering_marks`; the text helpers last.
 """
 
+import json
 import re
+from typing import Optional, cast
 
-from . import constants, mathq
+from . import constants, mathq, typed
 from .errors import EttaError
 
 BLANK = "(blank)"
@@ -68,7 +71,7 @@ NOT_TRANSFER_NOTE = "counted as an ordinary question"
 
 # --- step 1: the answer key --------------------------------------------------
 
-def grade_objective(question, answer):
+def grade_objective(question: typed.Question, answer) -> Optional[typed.KeyedResult]:
     """Grade one answer against the key.
 
     Returns {"verdict", "score", "correct_answer", "learner_answer",
@@ -90,7 +93,7 @@ def grade_objective(question, answer):
     return result
 
 
-def _result(verdict, correct_answer, learner_answer, misconception=None):
+def _result(verdict, correct_answer, learner_answer, misconception=None) -> typed.KeyedResult:
     """The key's result for one answer, in the shape `grade_objective` returns. The score
     follows the verdict: 1.0, 0.0, or None while the verdict is "uncertain"."""
     score = {"correct": 1.0, "incorrect": 0.0}.get(verdict)  # None while uncertain
@@ -103,7 +106,15 @@ def _result(verdict, correct_answer, learner_answer, misconception=None):
     }
 
 
-def _grade_multiple_choice(question, text):
+def credited(objective: typed.KeyedResult) -> typed.KeyedResult:
+    """The key's result for an answer as it was when the key credited it: `objective`, what
+    the checker says of the answer now, with the credit in place of its verdict. For a quiz
+    recorded once and recorded again by a replay, where the checker has been made stricter
+    in between (quizlog.first_judgments names the answers)."""
+    return _result("correct", objective["correct_answer"], objective["learner_answer"])
+
+
+def _grade_multiple_choice(question: typed.Question, text) -> typed.KeyedResult:
     """Right only when the option the learner chose is the one option marked correct. A
     wrong option's misconception travels with the result; an answer that names no option
     is incorrect and is shown as typed."""
@@ -123,7 +134,7 @@ def _grade_multiple_choice(question, text):
     )
 
 
-def names_no_option(question, text):
+def names_no_option(question: typed.Question, text):
     """Whether a typed multiple-choice answer names none of the options ("I think b", "b?"):
     the key marks it incorrect as typed, and the tutor decides which option was meant."""
     return bool(text) and _chosen_option(question.get("options") or [], text) is None
@@ -174,7 +185,7 @@ def option_text(text):
     return " ".join(str(text).split())
 
 
-def _grade_fill_in_blank(question, text):
+def _grade_fill_in_blank(question: typed.Question, text) -> typed.KeyedResult:
     """mathq.compare's verdict on a typed answer ("correct", "incorrect" or "uncertain"),
     with the misconception of a known wrong answer when the answer is one. An answer equal
     to the key that only writes back the prompt's own expression is "uncertain" too."""
@@ -195,14 +206,19 @@ def _grade_fill_in_blank(question, text):
     return _result(verdict, accepted_text(question), text, misconception)
 
 
-def restates_prompt(question, text):
+def restates_prompt(question: typed.Question, text):
     """Whether a fill-in answer is an expression still to be worked out that the prompt
     itself shows ("3*4+2^3" for "Compute 3*4+2^3", "3/8" for "Write 3/8 as a decimal").
     Its value equals the key's, so the checker would credit a question typed back; the
     tutor decides instead. An answer written as the key writes it is never one ("3/4" for
-    "Which is larger, 3/4 or 2/3?"), and neither is a number with only a sign."""
-    answer = _plain_signs(text)
-    if not _UNWORKED.search(answer) or answer in [_plain_signs(blank) for blank in question.get("blanks") or []]:
+    "Which is larger, 3/4 or 2/3?"), and neither is a number with only a sign.
+
+    Parentheses around the whole of an answer or of an accepted answer are looked through
+    (_unwrapped): "(3*4+2^3)" works out no more than "3*4+2^3" does, and "(3/4)" is the
+    key's "3/4"."""
+    answer = _unwrapped(_plain_signs(text))
+    if not _UNWORKED.search(answer) or answer in [_unwrapped(_plain_signs(blank))
+                                                  for blank in question.get("blanks") or []]:
         return False
     # Not as a part of a longer number: "1/2" is not in "11/22".
     shown = re.search(r"(?<![\d.])%s(?!\d)" % re.escape(answer), _plain_signs(question.get("prompt")))
@@ -218,7 +234,23 @@ def _plain_signs(text):
     return re.sub(r"[\s$]", "", text)
 
 
-def accepted_text(question):
+def _unwrapped(text):
+    """`text` without the parentheses that enclose all of it, however many pairs:
+    "((3*4+2^3))" is "3*4+2^3". "(1+2)*(3+4)" is left as it is: its first parenthesis
+    closes before the end, so the two at its ends are not a pair."""
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        for place, char in enumerate(text):
+            depth += (char == "(") - (char == ")")
+            if depth == 0:
+                break
+        if place != len(text) - 1:
+            break
+        text = text[1:-1]
+    return text
+
+
+def accepted_text(question: typed.Question):
     """The accepted answers of a fill-in question as the learner will read them:
     "4 or 4.0", with the tolerance spelled out when there is one ("9.81 (within 1%)")."""
     blanks = question.get("blanks") or []
@@ -236,7 +268,7 @@ def tolerance_text(tolerance):
     return "%g%%" % (float(tolerance) * 100)
 
 
-def explanation_feedback(question):
+def explanation_feedback(question: typed.Question):
     """The question's explanation, or None when it is empty. Only safe to show
     after grading: it usually spells out the answer."""
     return _clean(question.get("explanation"))
@@ -244,7 +276,7 @@ def explanation_feedback(question):
 
 # --- step 2: the tutor's judgment -------------------------------------------
 
-def judgment_problem(question, objective, judgment):
+def judgment_problem(question: typed.Question, objective: Optional[typed.KeyedResult], judgment):
     """Why `judgment` cannot settle this question, or None when it can.
 
     A free response needs {"score": 0..1}; an "uncertain" fill-in-the-blank
@@ -271,7 +303,7 @@ def judgment_problem(question, objective, judgment):
     return None
 
 
-def apply_judgment(question, objective, judgment):
+def apply_judgment(question: typed.Question, objective: Optional[typed.KeyedResult], judgment) -> typed.Graded:
     """Final result for one question: {"verdict", "score", "feedback",
     "pattern", "note", "overridden"}, plus "set_aside": a reason in SET_ASIDE (a
     right answer only) or "not_transfer": True when the judgment asks for them.
@@ -292,16 +324,17 @@ def apply_judgment(question, objective, judgment):
         verdict = _adjudicated_verdict(judgment)
         score = 1.0 if verdict == "correct" else 0.0
     else:
-        verdict, score = objective["verdict"], objective["score"]
+        # The key gave a verdict, so it gave the score with it (None only while "uncertain").
+        verdict, score = objective["verdict"], cast(float, objective["score"])
         if _override_to_correct(question, objective, judgment):
             verdict, score, overridden = "correct", 1.0, True
 
     pattern = note = None
     if verdict == "incorrect":
         pattern = (sanitize_pattern(judgment.get("error_pattern"))
-                   or sanitize_pattern((objective or {}).get("misconception")))
+                   or sanitize_pattern(objective.get("misconception") if objective else None))
         note = _clean(judgment.get("note"), one_line=True)
-    out = {
+    out: typed.Graded = {
         "verdict": verdict,
         "score": score,
         "feedback": _clean(judgment.get("feedback")),
@@ -313,7 +346,7 @@ def apply_judgment(question, objective, judgment):
     return out
 
 
-def lowering_marks(question, verdict, judgment):
+def lowering_marks(question: typed.Question, verdict, judgment) -> typed.LoweringMarks:
     """{"set_aside": a reason in SET_ASIDE} and/or {"not_transfer": True} from a judgment,
     checked.
 
@@ -325,13 +358,13 @@ def lowering_marks(question, verdict, judgment):
     """
     judgment = judgment if isinstance(judgment, dict) else {}
     qid = question.get("id", "?")
-    out = {}
+    out: typed.LoweringMarks = {}
     reason = judgment.get("set_aside")
     if reason is not None:
         if not isinstance(reason, str) or reason not in SET_ASIDE:
             raise EttaError("E_BAD_JUDGMENT",
-                            '%s: "set_aside" takes only %s, not %r.' % (qid, " or ".join(
-                                '"%s"' % key for key in SET_ASIDE), reason),
+                            '%s: "set_aside" takes only %s, not %s.' % (qid, " or ".join(
+                                '"%s"' % key for key in SET_ASIDE), json.dumps(reason)),
                             'Write "set_aside": "repeat" for a question that repeated an earlier one, '
                             '"set_aside": "invalid" for a question whose answer key (or the question '
                             "itself) was wrong, or leave it out.")
@@ -381,7 +414,7 @@ def _adjudicated_verdict(judgment):
     return None
 
 
-def _override_to_correct(question, objective, judgment):
+def _override_to_correct(question: typed.Question, objective: typed.KeyedResult, judgment):
     """True when the tutor validly overrides a keyed "incorrect" to "correct".
 
     Overrides only ever help the learner: an answer the key marked correct

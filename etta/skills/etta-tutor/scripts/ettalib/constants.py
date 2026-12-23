@@ -14,7 +14,7 @@ values; a test checks the two agree).
 # refuses to build when the two differ. A record's state names the version of the engine that
 # created it, and each event in its history the version that wrote that event ("engine"), for
 # a person to read: nothing compares either (SCHEMA_VERSION decides what can be opened).
-SKILL_VERSION = "1.15.0"
+SKILL_VERSION = "1.16.0"
 # The number of the data format this engine writes: what the state, the history and the quiz
 # records hold and how it is read. It goes up by one whenever an engine that does not know a
 # change would read a record wrongly or lose something by saving it (a field that changes its
@@ -252,7 +252,7 @@ BACKUPS_KEPT = 7
 HOME_DIR_NAME = "Etta"
 MARKER_FILE = "etta.json"
 PROJECT_PASS_SCORE = 70
-SUBMISSIONS_KEPT = 10       # per project: {"date","score","status","feedback","headline"}, newest first
+SUBMISSIONS_KEPT = 10       # per project: {"date","score","status","feedback","headline","digest"}, newest first
 DEFAULT_HOME_ENV = "ETTA_HOME"
 
 DOMAIN_ORDER = (
@@ -294,7 +294,8 @@ LOST_REPLY_RESENDS = 1              # a write whose reply was lost is sent again
                                     # retry key; if that reply is lost too, the engine reads the head to decide
 STORE_LIST_LIMIT = 1000             # the document limit a listing asks for; the store still pages by size
 REPLAY_GAP_SECONDS = 60             # a replayed event is stamped no earlier than this long after the newest event
-                                    # of the record it is replayed onto
+                                    # of the record it is replayed onto, except where that would date it after
+                                    # today: then at that event's time or later, without the gap (replay._stamp)
 PROJECT_FILE_MAX_BYTES = 512000     # a project file larger than this (512 KB) stays on its own device: neither the
                                     # shared record nor the export carries it
 OTHER_FILE_MAX_BYTES = 512000       # the same for any other file, one that is not Etta's own (512 KB) ...
