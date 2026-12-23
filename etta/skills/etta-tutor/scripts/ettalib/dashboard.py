@@ -77,8 +77,6 @@ STATUS_MARKS = {
     "available": ("○", "Available"),
     "locked": ("🔒", "Locked"),
 }
-# the same four words for a whole subject (a subject is "completed" when every concept in it is)
-SUBJECT_STATUSES = ("completed", "in_progress", "available", "locked")
 PROJECT_MARKS = {
     "passed": ("✓", "Passed"),
     "submitted": ("•", "Submitted"),
@@ -490,12 +488,6 @@ def _first_worked(row):
     return None
 
 
-def _patterns(state, cur):
-    """The mistake patterns seen most often across all concepts, most frequent first
-    (the first PATTERNS_SHOWN of them)."""
-    return _pattern_tally(state, cur)["ranked"][:PATTERNS_SHOWN]
-
-
 def _pattern_tally(state, cur):
     """{"ranked": every mistake pattern still live, most frequent first, then most recently
     seen; "mistakes": every recorded mistake, repeats counted}. A mistake its concept's
@@ -729,8 +721,7 @@ def _apply_rows(rows, event):
     """Fold one history event into {concept id: (attempts, mastery)}.
 
     A patch carries each changed concept's whole row (null when removed); an event
-    marked "full" carries every row. Events an import brought ("compact") carry only
-    a summary of each row, which holds the two fields read here.
+    marked "full" carries every row.
     """
     patch = event.get("patch")
     if not isinstance(patch, dict):

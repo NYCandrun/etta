@@ -8,7 +8,7 @@ Claude does the teaching. A bundled engine (plain Python, standard library only,
 
 - Claude with code execution turned on (Cowork, Claude Code, or chat).
 - A folder on your own device for your record. In Cowork and chat, connect a folder to the session: the sandbox's own files do not last beyond the session. In Claude Code on your own computer an ordinary folder such as `~/Etta` works; Claude Code on the web, like any cloud session, runs in a sandbox that does not last, so treat it like chat. Etta keeps everything in an `Etta` folder there: your progress, a full history, daily backups, lesson notes, charts, project work, and `dashboard.html`. Without a folder or the shared record below, Etta still teaches, but progress is kept only if you save the export file it offers.
-- Or, the shared record: where Claude can use artifacts (for example a phone or web chat on claude.ai, or Claude Code), your record can live in a private page in your Claude account called "Etta learner record", so you can study on your phone, on the web and on a computer with one record. A computer folder can be kept in step with it, or you can use either on its own. Ask Etta about studying on another device to set it up.
+- Or, the shared record: where Claude can use artifacts (for example a phone or web chat on claude.ai, or Claude Code), your record can live in a private page in your Claude account called "Etta learner record", so you can study on your phone, on the web and on a computer with one record. A computer folder can be kept in step with it, or you can use either on its own. Study in one chat or on one device at a time, and finish a sitting before starting another: when two are open at once, the work of the one saved second is added on top of the other's, and a quiz from it may not carry over. Ask Etta about studying on another device to set it up.
 
 ## Installing
 
@@ -27,7 +27,7 @@ Or simply open a Claude Code session in a copy of the repository: its `CLAUDE.md
 
 **claude.ai (chat).** From a browser on a computer, go to Customize > Skills, press +, then Create skill > Upload a skill, and pick `etta-tutor.skill` (if the form refuses the `.skill` ending, rename the file to end in `.zip`). Turn it on. This is the tutor on its own: the `/etta:` commands and the two helper agents come only with the plugin. Ask for Etta in plain words ("teach me calculus"), or type `/` and pick the skill.
 
-If you use Etta in more than one place, update it everywhere: an older version cannot open a record saved by a newer one, nor read the newer export files (`.zip`).
+If you use Etta in more than one place, update it everywhere. An older version may be unable to open a record or an export file saved by a newer one, and where it can open one it knows nothing of what the newer version added. Version 1.15 and the versions before it do not read each other's records or export files at all: each refuses the other's and leaves it as it is.
 
 ## Using it
 

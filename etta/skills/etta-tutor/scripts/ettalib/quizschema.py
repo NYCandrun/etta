@@ -86,7 +86,6 @@ QUESTION_KEYS_ALSO_READ = ("isTransfer", "id", "figure")
 OPTION_KEYS = ("id", "text", "isCorrect", "misconception")
 OPTION_KEYS_ALSO_READ = ("is_correct",)
 COMMON_WRONG_KEYS = ("answer", "misconception")
-PUBLIC_KEYS = ("id", "type", "prompt", "options", "figure")
 _CHART_FENCE = re.compile(r"(```|~~~)\s*etta-chart", re.IGNORECASE)
 # A fill-in is compared by VALUE, so "sqrt(50)" is accepted for 5*sqrt(2) and 45000
 # for 4.5*10^4. A prompt that tells the learner what form to give the answer in may be
@@ -357,7 +356,8 @@ def _repair_question(item, qid, kind, phase_of=None, tagged=None, fresh=True):
                 if precision:
                     warnings.append(precision)
         elif measured and not _EXACT.search(question["prompt"]):
-            numbers = [blank for blank in question["blanks"] if mathq.numeric_value(blank) is not None]
+            # A key of exactly 0 is left out: a relative tolerance does nothing for it (C054).
+            numbers = [blank for blank in question["blanks"] if mathq.numeric_value(blank) not in (None, 0)]
             if numbers:
                 warnings.append('blank "%s" has no "tolerance": if this is a measured quantity, an answer '
                                 'rounded differently will be marked wrong: add "tolerance": 0.01; ignore '
@@ -545,7 +545,9 @@ def _rounded_key_warning(prompt, blanks):
         rounded = exact.quantize(decimal.Decimal(1).scaleb(last_place), rounding=decimal.ROUND_HALF_UP)
     except decimal.InvalidOperation:      # more digits than the context holds: nothing to say
         return None
-    text = format(rounded.quantize(decimal.Decimal(1)) if last_place > 0 else rounded, "f")
+    # "f" writes every digit ("1400" for 1.4E+3), whatever their number: a mass of 10^30 kg has
+    # more of them than the context could hold in a second quantize.
+    text = format(rounded, "f")
     if mathq.compare(text, blanks) == "correct":
         return None
     return ('the prompt asks for %s, but %s would be marked wrong for "%s": add "%s" to blanks'
@@ -568,9 +570,14 @@ def _repair_tolerance(item, blanks, problems, warnings):
         problems.append('"tolerance" must be a relative tolerance above 0 and at most %g '
                         "(0.01 means within 1%% of the accepted value)" % constants.TOLERANCE_MAX)
         return None
-    if not any(mathq.numeric_value(blank) is not None for blank in blanks):
+    values = [value for value in (mathq.numeric_value(blank) for blank in blanks) if value is not None]
+    if not values:
         warnings.append('"tolerance" only applies to numeric answers, and no accepted answer here '
                         "is a number")
+    elif not any(values):
+        # C054: within 1% of 0 is 0 itself.
+        warnings.append('"tolerance" is relative, so it allows nothing around an accepted answer of 0: '
+                        "an answer that is not exactly 0 goes to you to judge")
     return float(value)
 
 
@@ -683,23 +690,29 @@ def _letter(position):
     return "abcdefghijklmnopqrstuvwxyz"[position] if position < 26 else "opt%d" % (position + 1)
 
 
+def number_text(value):
+    """A bare JSON number as the text that is kept, for an accepted answer and for a learner's
+    answer alike (quizflow stores an answer through here). str() writes a very small or very
+    large number in e-notation ("6.67e-11"), which the checker does not read and no learner
+    typed, so it is stored as "6.67*10^(-11)"."""
+    mantissa, e_notation, exponent = str(value).partition("e")
+    return "%s*10^(%d)" % (mantissa, int(exponent)) if e_notation else mantissa
+
+
 def _answer_text(value):
     """An accepted answer as text. A bare JSON number is repaired to its text."""
     if isinstance(value, str):
         return value.strip()
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        # str() writes a very small or very large number in e-notation ("6.67e-11"), which
-        # the checker does not read, so it is stored as "6.67*10^(-11)".
-        mantissa, e_notation, exponent = str(value).partition("e")
-        return "%s*10^(%d)" % (mantissa, int(exponent)) if e_notation else mantissa
+        return number_text(value)
     return ""
 
 
 def _repair_blanks(raw_blanks, problems, warnings):
     """The accepted answers of a fill-in question as texts, empty ones dropped. None left is
-    a problem; one that holds symbols and cannot be read as a number draws a warning,
-    because it will be compared as text, and so does one that is read as a number and may
-    have been meant as a pair or a list ("2,100")."""
+    a problem; one that holds symbols or a digit and cannot be read as a number ("2pi",
+    "1e5") draws a warning, because it will be compared as text, and so does one that is
+    read as a number and may have been meant as a pair or a list ("2,100")."""
     if not isinstance(raw_blanks, list):
         problems.append("fill_in_blank missing blanks array")
         return []
@@ -707,7 +720,7 @@ def _repair_blanks(raw_blanks, problems, warnings):
     if not blanks:
         problems.append("fill_in_blank has no acceptable answers")
     for blank in blanks:
-        symbols = any(not (ch.isalnum() or ch == " ") for ch in blank)
+        symbols = any(ch.isdigit() or not (ch.isalnum() or ch == " ") for ch in blank)
         value = mathq.numeric_value(blank)
         if symbols and value is None:
             warnings.append('blank "%s": the checker will compare this as text; consider '

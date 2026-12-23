@@ -80,8 +80,11 @@ What each event becomes (the table of section 7.1):
                                 other mistakes of that relabel are still relabeled
   lesson_start, lesson_done     the same commands with the set-aside notes, rungs and strategy
   note, preference              note (a preference with --preference)
-  setting                       set with the same value. A setting both devices changed is
-                                named; the later change, by its original time, stands
+  setting                       set with the same value, stored through settings.apply as the
+                                command stores it. A setting both devices changed is named;
+                                the later change, by its original time, stands. A fixed
+                                offset is refused there, and named here as not added, while
+                                a time zone on the newer record decides the local day
   project_record                project record with the evaluation kept beside the feedback
   placement, placement_skip,    not replayed; named
   import, rebuild
@@ -96,8 +99,7 @@ What each event becomes (the table of section 7.1):
                                 asked to do next is a short list. Not named when the sitting
                                 itself met or cleared the request later, or when the newer
                                 record holds the same request
-  requests_cleared,             not replayed, and nothing is said
-  request_met
+  requests_cleared              not replayed, and nothing is said
   charts and other files        copied where the newer record lacks them, with their own
                                 modification times
 
@@ -138,10 +140,10 @@ quizflow writes has to be checked against this list.
 
 One part of the reading is not done here. What the tutor sent for a quiz (the judgments of
 its first grading, the changes of each correction and relabel) is kept and read by
-quizlog.py, for records with a log and for those an earlier engine wrote without one. This
-module hands quizlog the quiz record and the event's payload whole, and names no field of
-the record's "results", "amended", "relabeled" or "log", nor of an event's "amended",
-"relabeled", "log_n" or "changes".
+quizlog.py, from the record's log and the event's copy of its changes. This module hands
+quizlog the quiz record and the event's payload whole, and names no field of the record's
+"results", "amended", "relabeled" or "log", nor of an event's "amended", "relabeled",
+"log_n" or "changes".
 
 From a history event (set aside in events.jsonl, or in this folder's history):
   "seq"                a whole number; a line without one is not an event (_lines).
@@ -149,14 +151,18 @@ From a history event (set aside in events.jsonl, or in this folder's history):
                        how the record is known to hold a set-aside event (_Known.match) and
                        how a step cut short is found again (_landed). An event without one
                        is never taken for another.
-  "type"               compared with QUIZ_TYPES, RECORD_TYPES, SILENT_TYPES, NAMED_TYPES and
+  "type"               compared with QUIZ_TYPES, RECORD_TYPES, SILENT_TYPES and
                        REQUEST_TYPE, and with lesson_start, lesson_done, note, preference,
                        setting and project_record. An event of any other type is named to the learner as
                        one this version does not know.
   "at"                 ISO time text: the time of the action, unless the payload holds
-                       "replayed_from", which then is (_original_text). The event's own "at"
-                       is also what a quiz record stamps on the questions a correction or a
-                       relabel changed, so it is given to quizlog with the event's change.
+                       "replayed_from", which then is (_original_text).
+  "patch", "full"      read for one thing: the list of what the learner asked to do next
+                       as that save left it ("requests" in the patch, which store writes
+                       whole whenever the list changed; an event marked "full" holds the
+                       whole state, so one without the list left it empty). It says which
+                       of the sitting's requests the sitting itself met or cleared
+                       (_requests_left).
   "payload"            an object; anything else is read as an empty one (_payload).
     "replayed_from"    the original time of a replayed action. store.commit adds it inside
                        store.replay_origin and nothing else does. It is the time the action
@@ -170,9 +176,6 @@ From a history event (set aside in events.jsonl, or in this folder's history):
     "quiz_id"          on every quiz event. A step is planned for a quiz only when its id
                        has the form of _QUIZ_ID.
     "kind", "concept"  on quiz events. "kind": "placement" marks a placement check.
-    "questions"        on quiz_record and testout_failed: the error patterns as first
-                       recorded, read by quizlog.patterns_in for a record without a log
-                       (_recorded_patterns).
     "n_correct", "total"
                        on quiz_record and testout_failed: the score, read only to word the
                        item of a step that landed in an interrupted call.
@@ -183,8 +186,8 @@ From a history event (set aside in events.jsonl, or in this folder's history):
                        on lesson_start and lesson_done.
     "text"             on note and preference.
     "key", "value"     on setting.
-    "id", "kind"       on request and request_met: the concept asked for, and "lesson" or
-                       "testout" (_requests_to_name). This folder's state is read for its
+    "id", "kind"       on request: the concept asked for, and "lesson" or "testout"
+                       (_requests_to_name). This folder's state is read for its
                        "requests", a list of entries with the same two fields.
     "saved"            on quiz_save: the ids of the questions that command saved an answer
                        to, for a quiz in progress begun before the common point (_saved_ids).
@@ -200,8 +203,8 @@ From a quiz record (quizzes/YYYY-MM/<quiz id>.json, in the copy set aside):
   "hash"               the fingerprint of the questions.
   "felt"               how the quiz felt to the learner, passed to quiz record again.
 The whole record also goes to quizlog: first_judgments for the judgments of its first
-grading, changes_of for the changes of a correction or relabel from an earlier engine, and
-(this folder's record of the quiz) held_changes for what is already changed here.
+grading, and (this folder's record of the quiz) held_changes for what is already changed
+here.
 
 From the quiz in progress (pending-quiz.json in the copy set aside): "quiz_id", "sealed"
 (the questions, opened with store.unseal), "answers" (None until submitted),
@@ -224,8 +227,7 @@ Taken for granted about the writer. These hold only as long as quizflow keeps to
   - The judgments quizlog gives for a recorded quiz give its first results again under
     the checker as it is now. This one is not trusted: quizlog.first_judgments checks it
     for every question before the quiz is started, and a record that fails is not carried.
-    What quizlog takes for granted about a record without a log is written in its own
-    docstring.
+    Nor is a record whose log is gone: its judgments are not worked out another way.
   - quiz amend takes a correction or a relabel in the form the tutor sent it, and refuses
     a question already corrected, or a mistake already relabeled (E_ALREADY_AMENDED).
   - quiz amend refuses a whole relabel when one question it names has no mistake to
@@ -250,9 +252,10 @@ engine's own commands, the progress file, and the account given to the learner.
 
 What it must never do.
   - Work out mastery, a schedule, a streak or XP. Every change to the record goes through
-    the engine's own functions (quizflow, lessons, projects), which apply their own rules
-    and guards, or, for a setting and for taking back a quiz this replay started, through
-    store.commit as etta.py's `set` and quiz discard do. The only files this module writes
+    the engine's own functions (quizflow, lessons, projects, and settings.apply for a
+    setting, which is the one the `set` command stores through), which apply their own
+    rules and guards, or, for taking back a quiz this replay started, through
+    store.commit as quiz discard does. The only files this module writes
     or removes itself are replay.json, the quiz in progress and its figures around a quiz
     it could not carry, and the learner files copied where the record lacks them.
   - Merge two states, or invent an answer, a judgment or a time. What cannot be repeated
@@ -308,7 +311,8 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 
-from . import clock, curriculum, gamify, lessons, partkeys, projects, quizflow, quizlog, replayaside, store, syncids
+from . import clock, curriculum, gamify, lessons, partkeys, projects, quizflow, quizlog, replayaside, settings, store
+from . import syncids
 from . import constants as C
 from .errors import EttaError
 
@@ -358,11 +362,15 @@ CHANGE_WORDS = {
 # id, the time and what to send again; it is written for the tutor and goes in the item's
 # "detail".
 CHANGE_WAITS = "an earlier change to that quiz was not fully saved on this record, and has to be finished first"
+# Why a change to a quiz is not added when this record's copy of the quiz no longer holds its
+# log (quiz amend refuses it, under the code it also gives a quiz that was quizzed again
+# since, so the words of QUIZ_REFUSALS for that code would not be true here). The engine's own
+# message goes in the item's "detail".
+CHANGE_NO_LOG = ("the saved copy of that quiz on this record was changed or damaged, so it can no longer be "
+                 "corrected or relabeled")
 # Carry nothing a learner did that the newer record lacks: nothing is said about them.
 SILENT_TYPES = ("quiz_discard", "quiz_expired", "curriculum_upgrade", "init", "quiz_save",
-                "requests_cleared", "request_met")
-# Not replayed, and named (section 7.1).
-NAMED_TYPES = ("placement", "placement_skip", "import", "rebuild")
+                "requests_cleared")
 # What the learner asked to do next: not replayed, and named unless the sitting met or cleared it
 # later or the newer record holds it too (_requests_to_name).
 REQUEST_TYPE = "request"
@@ -381,16 +389,14 @@ _LANDS_AS = {"quiz_start": ("quiz_new",), "quiz_submit": ("quiz_submit",),
 _STOP_CODES = ("E_BUSY", "E_WRITE_FAILED", "E_READONLY", "E_NO_HOME", "E_STATE_UNRECOVERABLE",
                "E_NEWER_SCHEMA", "E_BAD_PATH")
 
-# The settings `set` stores, as etta.py's `set` does: the learner's own fields under "learner",
-# everything else under "settings" (see the handoff note in run's docstring). The two lists are
-# the ones etta.py reads (constants.py); SETTING_WORDS below has a line for each name in them.
-LEARNER_KEYS = C.LEARNER_SETTINGS
-SETTING_KEYS = C.SETTING_KEYS
+# What the learner is told a setting is called. The settings themselves, what each may hold
+# and how one is stored are settings.py's (settings.SETTING_KEYS and LEARNER_SETTINGS, which
+# the `set` command reads too); this table has a line for each name in those two lists.
 SETTING_WORDS = {"daily_goal_minutes": "daily study goal", "new_concepts_per_session": "number of new topics a sitting",
                  "days_per_week": "number of study days a week", "quiz_style": "quiz style", "math_style": "math style",
                  "route": "route through the course", "tz": "time zone",
                  "utc_offset_minutes": "time zone offset", "name": "name", "goal": "goal",
-                 "target": "target subject"}
+                 "target": "target subject", "interests": "list of interests"}
 VALUE_WORDS = {("quiz_style", "sheet"): "all questions at once", ("quiz_style", "one"): "one question at a time",
                ("math_style", "latex"): "typeset math", ("math_style", "plain"): "plain-text math",
                ("route", "full"): "the whole course in order", ("route", "direct"): "straight toward the target"}
@@ -591,20 +597,19 @@ class _Replay(object):
     def _requests_to_name(self, events):
         """The sequence numbers of the sitting's requests (what the learner asked to do next)
         that are named as not carried: those still on the sitting's list at its end, which
-        this record's own list does not hold. A request leaves the sitting's list when its
-        lesson starts, when its test-out is recorded (request_met), and when the list is
-        cleared. A request is never replayed: adding one is a rule of the `next` command."""
+        this record's own list does not hold. A request leaves the sitting's list in the save
+        of the command that met it (its lesson started, the quiz that met it recorded) or
+        cleared the list, and each such save holds the list as it left it (_requests_left):
+        the rules for that are requestlist's and are not repeated here. A request is never
+        replayed: adding one is a rule of the `next` command."""
         standing = {}
         for event in events:
-            kind, payload = event.get("type"), _payload(event)
-            if kind == REQUEST_TYPE:
+            payload = _payload(event)
+            if event.get("type") == REQUEST_TYPE:
                 standing[(payload.get("id"), payload.get("kind"))] = event["seq"]
-            elif kind == "requests_cleared":
-                standing.clear()
-            elif kind == "request_met":
-                standing.pop((payload.get("id"), payload.get("kind")), None)
-            elif kind == "lesson_start":
-                standing.pop((payload.get("concept"), "lesson"), None)
+            left = _requests_left(event)
+            if left is not None:
+                standing = dict((key, seq) for key, seq in standing.items() if key in left)
         if not standing:
             return set()
         here = store.load(self.home).get("requests")
@@ -661,9 +666,8 @@ class _Replay(object):
         if kind in QUIZ_TYPES:
             step = self._quiz_step(step, payload, quiz_id, quizzes, recorded, pending_id, last_submit)
             if step["action"] in CHANGE_TYPES:
-                # The change itself, as quizlog reads it from the event, with the event's own
-                # time: the time the quiz record stamps on the questions that command changed.
-                step["change"] = quizlog.event_ref(kind, payload, event.get("at"))
+                # The change itself, as quizlog reads it from the event.
+                step["change"] = quizlog.event_ref(payload)
             return step
         if kind in ("lesson_start", "lesson_done"):
             step.update(action=kind, concept=payload.get("concept"))
@@ -1057,7 +1061,7 @@ class _Replay(object):
             record = store.load_quiz_record(self.files_dir, quiz_id)
         except EttaError:
             record = {}
-        changes = quizlog.changes_of(step.get("change"), record)
+        changes = quizlog.changes_of(step.get("change"))
         here = self._record_here(target)
         held = quizlog.held_changes(here, changes)
         differ = [qid for qid in changes if held.get(qid) == quizlog.OTHER]
@@ -1237,7 +1241,7 @@ class _Replay(object):
         try:
             source = self._source(step["quiz"])
             if source["record"] is not None:
-                self._judgments(step["quiz"], source)   # checked before anything is started
+                self._judgments(source)   # checked before anything is started
             mine = self._quiz_open(step, state, stamp, source)
             saved = self._saved_to_put(step, source, mine)
             if saved:
@@ -1331,7 +1335,7 @@ class _Replay(object):
         try:
             source = self._source(step["quiz"])
             if source["record"] is not None:
-                self._judgments(step["quiz"], source)
+                self._judgments(source)
             mine = self._quiz_open(step, state, stamp, source)
             if source["answers"] is not None and mine.get("answers") != source["answers"]:
                 self._note_replaced(step, mine, source["answers"])
@@ -1350,7 +1354,7 @@ class _Replay(object):
             return SKIPPED, None
         try:
             source = self._source(step["quiz"])
-            judgments = self._judgments(step["quiz"], source)
+            judgments = self._judgments(source)
             mine = self._quiz_open(step, state, stamp, source)
             if mine.get("answers") != source["answers"]:
                 self._note_replaced(step, mine, source["answers"])
@@ -1413,7 +1417,10 @@ class _Replay(object):
         it (an earlier call was stopped between the two) is among the questions left, since
         the file is what is read here. quiz amend, sent the same change again, writes the
         file and saves nothing a second time. Any other change to that quiz is refused until
-        then, and is named with CHANGE_WAITS."""
+        then, and is named with CHANGE_WAITS.
+
+        A change for a quiz whose record here has lost its log is refused by quiz amend and
+        named with CHANGE_NO_LOG."""
         quiz_id = step["quiz"]
         info = self.progress["quizzes"].get(quiz_id) or {}
         if info.get("state") == "not carried":
@@ -1424,7 +1431,7 @@ class _Replay(object):
             record = store.load_quiz_record(self.files_dir, quiz_id)
         except EttaError:
             raise _NotCarried("its saved copy was not found among the work set aside")
-        changes = quizlog.changes_of(step.get("change"), record)
+        changes = quizlog.changes_of(step.get("change"))
         if not changes:
             raise _NotCarried(words["lost"])
         here = self._record_here(target)
@@ -1448,6 +1455,8 @@ class _Replay(object):
         except EttaError as exc:
             if exc.code == "E_BAD_AMEND" and here and quizlog.owed(self.home, here) is not None:
                 raise _NotCarried(CHANGE_WAITS, exc.code, detail=exc.message)
+            if exc.code == "E_AMEND_TOO_LATE" and here and not quizlog.has_log(here):
+                raise _NotCarried(CHANGE_NO_LOG, exc.code, detail=exc.message)
             raise
         self._note_files(out)
         return CARRIED, self._change_item(step, record, target, differ, gone)
@@ -1496,26 +1505,17 @@ class _Replay(object):
         except EttaError:
             return {}
 
-    def _judgments(self, quiz_id, source):
+    def _judgments(self, source):
         """The tutor's judgments of a recorded quiz as quizlog gives them: the ones the tutor
-        sent, or for a record from an earlier engine the ones worked out from it; either way
-        checked to give the first result again for every question. Raises _NotCarried when
-        they cannot."""
+        sent, checked to give the first result again for every question. Raises _NotCarried
+        when they do not, and when the record does not hold them (its log is gone)."""
         record = source["record"]
         if record is None:
             raise _NotCarried("it was never marked")
-        found = quizlog.first_judgments(record, self._recorded_patterns(quiz_id))
+        found = quizlog.first_judgments(record)
         if found is None:
             raise _NotCarried("its grading could not be repeated exactly")
         return found
-
-    def _recorded_patterns(self, quiz_id):
-        """{question id: pattern} as the quiz_record event set aside logged them (before any amend)."""
-        for event in replayaside.aside_events(self.aside_dir):
-            payload = _payload(event)
-            if event.get("type") in RECORD_TYPES and payload.get("quiz_id") == quiz_id:
-                return quizlog.patterns_in(payload)
-        return {}
 
     # --- lessons, notes, settings, projects --------------------------------------------------------
 
@@ -1576,7 +1576,7 @@ class _Replay(object):
         """Apply the setting, unless the other device changed the same setting later (by original
         time): then the later change stands, and this one is named as not applied."""
         key, value = step.get("key"), step.get("value")
-        if key not in SETTING_KEYS + LEARNER_KEYS or not _setting_value(value):
+        if key not in settings.SETTING_KEYS + settings.LEARNER_SETTINGS or not _setting_value(key, value):
             raise _NotCarried("this version of Etta does not know that setting")
         label, shown = SETTING_WORDS[key], _value_words(key, value)
         other = step.get("other")
@@ -1585,7 +1585,9 @@ class _Replay(object):
                 "setting", step, "Your %s was changed on both devices. The later change, to %s on your other "
                 "device, is kept, so this device's change to %s was not applied."
                 % (label, _value_words(key, other.get("value")), shown), key=key)
-        saved = _apply_setting(self.home, state, key, value, stamp)
+        # Stored as the `set` command stores it. What that refuses, an offset while a stored time
+        # zone decides the local day, is refused here too, and named as not added (_run_step).
+        saved = settings.apply(self.home, state, key, value, stamp)
         self._note_files(saved)
         return CARRIED, self._setting_item(step)
 
@@ -2184,6 +2186,20 @@ def _payload(event):
     return payload if isinstance(payload, dict) else {}
 
 
+def _requests_left(event):
+    """The (id, kind) of every request on the list as this event's save left it, or None when
+    the save did not change the list. store writes the list whole into the patch of every
+    event that changed it; an event marked "full" holds the whole state, so one without the
+    list left it empty."""
+    patch = event.get("patch")
+    patch = patch if isinstance(patch, dict) else {}
+    if "requests" not in patch and not event.get("full"):
+        return None
+    listed = patch.get("requests")
+    return set((item.get("id"), item.get("kind")) for item in (listed if isinstance(listed, list) else [])
+               if isinstance(item, dict))
+
+
 def _origin(event):
     """An event's origin (the id of the action it records, see store), or None when the line
     holds none that is text: such an event is never taken for another."""
@@ -2371,16 +2387,21 @@ def _engine_reason(exc):
     return message[:1].lower() + message[1:] if message else "Etta could not add it"
 
 
-def _setting_value(value):
-    """Whether a value is of a kind `set` stores: nothing, text or a whole number (true and
-    false are not numbers here)."""
+def _setting_value(key, value):
+    """Whether a value is of a kind `set` stores for that setting: a list of texts for the
+    interests, and for any other nothing, text or a whole number (true and false are not
+    numbers here)."""
+    if key == "interests":
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
     return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 
 def _value_words(key, value):
     """A setting's value in words for the learner."""
-    if value is None:
+    if value is None or value == []:
         return "nothing (cleared)"
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
     if (key, value) in VALUE_WORDS:
         return VALUE_WORDS[(key, value)]
     if key == "daily_goal_minutes":
@@ -2388,19 +2409,3 @@ def _value_words(key, value):
     if key == "utc_offset_minutes":
         return "%s minutes from UTC" % value
     return str(value)
-
-
-def _apply_setting(home, state, key, value, now):
-    """Store one setting already checked when it was first set, as etta.py's `set` does, and save
-    it. A time zone also sets the offset used where zone data is missing, when this machine knows
-    the zone (otherwise the offset the record holds stays)."""
-    section = "learner" if key in LEARNER_KEYS else "settings"
-    state.setdefault(section, {})[key] = value
-    if key == "tz" and value and clock.ZoneInfo is not None:
-        try:
-            offset = int(now.astimezone(clock.ZoneInfo(value)).utcoffset().total_seconds() // 60)
-        except Exception:
-            offset = None
-        if offset is not None:
-            state["settings"]["utc_offset_minutes"] = offset
-    return store.commit(home, state, "setting", {"key": key, "value": value}, now)

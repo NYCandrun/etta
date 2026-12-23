@@ -14,7 +14,7 @@ values; a test checks the two agree).
 # refuses to build when the two differ. A record's state names the version of the engine that
 # created it, and each event in its history the version that wrote that event ("engine"), for
 # a person to read: nothing compares either (SCHEMA_VERSION decides what can be opened).
-SKILL_VERSION = "1.14.0"
+SKILL_VERSION = "1.15.0"
 # The number of the data format this engine writes: what the state, the history and the quiz
 # records hold and how it is read. It goes up by one whenever an engine that does not know a
 # change would read a record wrongly or lose something by saving it (a field that changes its
@@ -82,6 +82,7 @@ MATH_TOLERANCE = 1e-9
 TOLERANCE_MAX = 0.05        # largest relative tolerance a numeric blank may ask for
 ERROR_PATTERN_MAX_CHARS = 120
 ANSWER_MAX_CHARS = 4000
+TUTOR_FILE_MAX_BYTES = 512000       # a file the tutor writes for a command (--file and the like) is refused above this (512 KB)
 
 # --- quizzes -----------------------------------------------------------------
 MIN_QUESTIONS = 3           # hard floor (app's quiz_schema.rs)
@@ -152,7 +153,7 @@ QUIZ_LOOKBACK_DAYS = 3
 # shape.LEARNER).
 SETTING_KEYS = ("daily_goal_minutes", "new_concepts_per_session", "days_per_week", "quiz_style",
                 "math_style", "route", "tz", "utc_offset_minutes")
-LEARNER_SETTINGS = ("name", "goal", "target")
+LEARNER_SETTINGS = ("name", "goal", "target", "interests")
 
 # --- session -----------------------------------------------------------------
 GOAL_CHOICES = (15, 30, 45, 60)
@@ -204,6 +205,12 @@ MISTAKE_SETTLED_AFTER = 2   # passed quizzes on a concept after a mistake was la
 # --- learner memory kept in state --------------------------------------------
 MISTAKES_KEPT = 5
 MISTAKES_IN_BRIEF = 3
+# One kept mistake is short, since it is read again in every later brief: the question, the
+# learner's answer and the right one, and the note are cut to these lengths by whoever keeps
+# one, the quiz flow or a project's result (grading.sanitize_pattern caps the pattern).
+MISTAKE_Q_MAX_CHARS = 300
+MISTAKE_ANSWER_MAX_CHARS = 160
+MISTAKE_NOTE_MAX_CHARS = 200
 NOTES_KEPT = 12
 NOTE_MAX_CHARS = 400        # a longer note is refused, never cut
 NOTES_IN_STATUS = 3         # the newest notes the status payload carries
@@ -292,7 +299,7 @@ PROJECT_FILE_MAX_BYTES = 512000     # a project file larger than this (512 KB) s
                                     # shared record nor the export carries it
 OTHER_FILE_MAX_BYTES = 512000       # the same for any other file, one that is not Etta's own (512 KB) ...
 OTHER_TOTAL_MAX_BYTES = 2000000     # ... and such files are carried, in path order, up to this much in all (2 MB)
-EXPORT_VERSION = 4                  # version of the export zip; JSON exports of versions 2 and 3 still import
+EXPORT_VERSION = 4                  # version of the export zip (2 and 3 were one-file JSON exports, no longer read)
 EXPORT_WARN_BYTES = 25000000        # an export larger than this (25 MB) is too large to attach to a chat, and the
                                     # reply says so
 CHAT_ATTACHMENT_MAX_BYTES = 30000000    # the largest file a chat accepts as an attachment (30 MB), named in that warning
