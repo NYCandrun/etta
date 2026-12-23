@@ -1,13 +1,13 @@
-"""Time helpers. All learner-facing dates are the learner's LOCAL date.
+"""Time helpers. Every date shown to the learner or stored for scheduling is the learner's LOCAL date.
 
-`now()` honors the ETTA_NOW environment variable (an ISO-8601 datetime, with
-or without offset) so tests and the CLI's --now flag are deterministic.
+`now()` honors the ETTA_NOW environment variable (an ISO-8601 datetime, with or without an offset); the
+command line's --now flag sets it.
 """
 
 import os
 from datetime import date, datetime, timedelta, timezone
 
-try:  # Python 3.9+, and only if the sandbox ships tz data
+try:  # Python 3.9+. Where the machine has no tz data this works, and looking up a zone fails.
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover
     ZoneInfo = None
@@ -43,7 +43,6 @@ def local_now(settings, at=None):
 
 
 def today(settings, at=None):
-    """The learner's local date."""
     return local_now(settings, at).date()
 
 

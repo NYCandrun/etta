@@ -1,29 +1,21 @@
 """Identifiers of the shared learner record, and the names Etta gives its files.
 
-From docs/design/SYNC.md:
+  record id   the first 10 characters, in lowercase base32, of the SHA-256 of the learner's
+              state.created_at. Two devices that link the same learner aim at the same record; a
+              learner who starts afresh with `init` gets a new created_at and so a new record.
+  slot id     "s" and 9 random lowercase letters and digits: the neutral name of one stored
+              document.
+  part id     <part key>_<6 characters of the content hash><4 random characters>, made afresh
+              for every save plan, so a part id is never reused.
+  tip         the SHA-256 of the history line that holds the state's sequence number; the head
+              and its chain carry it.
+  checksum    the SHA-256 of the canonical JSON of the head's other fields.
 
-  record id   the first 10 characters, in lowercase base32, of the SHA-256 of the
-              learner's state.created_at (section 2.1). Two devices that link the same
-              learner aim at the same record; a learner who starts afresh with `init`
-              gets a new created_at and so a new record.
-  slot id     "s" and 9 random lowercase letters and digits: the neutral name of one
-              stored document (section 2.1).
-  part id     <part key>_<6 characters of the content hash><4 random characters>, made
-              afresh for every save plan, so a part id is never reused (section 2.3).
-  tip         the SHA-256 of the history line that holds the state's sequence number;
-              the head and its chain carry it (section 2.4).
-  checksum    the SHA-256 of the canonical JSON of the head's other fields (section 2.4).
+It also names the store's paths, and the files and folders in a linked folder's .etta-sync/. It
+writes nothing.
 
-and the names of the store's paths (section 2.1) and of the files and folders in a
-linked folder's .etta-sync/ (section 4).
-
-This module never touches the store, and writes nothing. Two functions read the
-learner's folder: is_linked and read_not_held, which the export and the command
-line use without loading the sync commands.
-
-Functions given bad input by the code that calls them raise ValueError, as other
-engine modules do for a mistake in the calling code. Text read from the store or
-from a file is data: check it with is_record_id, is_slot_id and is_part_id first.
+Bad input from the calling code raises ValueError. Text read from the store or from a file is data:
+check it with is_record_id, is_slot_id and is_part_id first.
 """
 
 import base64
@@ -38,12 +30,12 @@ from . import partkeys
 
 # --- the formats of the identifiers ---------------------------------------------------------
 
-RECORD_ID_CHARS = 10            # characters of the record id
-SLOT_ID_PREFIX = "s"            # a slot id starts with this ...
-SLOT_ID_RANDOM_CHARS = 9        # ... followed by this many random characters
+RECORD_ID_CHARS = 10
+SLOT_ID_PREFIX = "s"
+SLOT_ID_RANDOM_CHARS = 9
 PART_HASH_CHARS = 6             # characters of the content hash in a part id ...
 PART_RANDOM_CHARS = 4           # ... followed by this many random characters
-PART_ID_SEPARATOR = "_"         # between the key and the rest of a part id
+PART_ID_SEPARATOR = "_"
 RANDOM_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 _RECORD_ID = re.compile(r"[a-z2-7]{%d}" % RECORD_ID_CHARS)
@@ -59,7 +51,6 @@ LARGEST_EXACT_INTEGER = 2 ** 53
 # --- record ids -------------------------------------------------------------------------------
 
 def record_id(created_at):
-    """The record id of the learner whose state.created_at is this text."""
     if not isinstance(created_at, str) or not created_at:
         raise ValueError("a record id is made from the state's created_at text, not %r" % (created_at,))
     digest = hashlib.sha256(created_at.encode("utf-8")).digest()
@@ -76,14 +67,11 @@ _SYSTEM_RANDOM = random.SystemRandom()
 
 
 def random_text(count, rng=None):
-    """`count` random lowercase letters and digits. `rng` (anything with .choice) is for tests;
-    without it the operating system's random source is used."""
     rng = rng or _SYSTEM_RANDOM
     return "".join(rng.choice(RANDOM_ALPHABET) for _ in range(count))
 
 
 def new_slot_id(rng=None):
-    """A new slot id: "s" and 9 random lowercase letters and digits."""
     return SLOT_ID_PREFIX + random_text(SLOT_ID_RANDOM_CHARS, rng)
 
 
@@ -92,7 +80,6 @@ def is_slot_id(text):
 
 
 def new_part_id(key, content_sha256, rng=None):
-    """A new part id for a part with this key whose packed stream has this SHA-256 (hex)."""
     if not partkeys.is_key(key):
         raise ValueError("%r is not a part key" % (key,))
     if not isinstance(content_sha256, str) or len(content_sha256) < PART_HASH_CHARS \
@@ -119,12 +106,8 @@ def part_id_key(part_id):
 # --- the head's tip and checksum --------------------------------------------------------------
 
 def tip_hash(line):
-    """The SHA-256 (hex) of one history line, as the head's `tip` and chain carry it.
-
-    `line` is the line as stored (bytes), or as text (taken as UTF-8, the engine's encoding),
-    with or without its line ending: a final "\\n" or "\\r\\n" is not part of the line.
-    Every device holds the same bytes, because history files are copied byte for byte.
-    """
+    """The SHA-256 (hex) of one history line, with or without its line ending. Every device holds the
+    same bytes, because history files are copied byte for byte."""
     if isinstance(line, str):
         data = line.encode("utf-8")
     elif isinstance(line, (bytes, bytearray)):
@@ -138,23 +121,19 @@ def tip_hash(line):
     return hashlib.sha256(data).hexdigest()
 
 
-HEAD_CHECKSUM_FIELD = "checksum"   # the head's own checksum, left out of what it covers
+HEAD_CHECKSUM_FIELD = "checksum"
 
 
 def canonical_json(value):
-    """The one way a head's fields are written for its checksum.
-
-    Keys sorted, no spaces, every character outside ASCII escaped. Because the store keeps
-    numbers as doubles, a whole number read back as 3.0 is written as 3, so the checksum
-    survives the round trip. A fraction, a number too large to pass through a double
-    unchanged, or anything JSON cannot hold raises ValueError: the head holds none.
-    """
+    """The one way a head's fields are written for its checksum. The store keeps numbers as doubles, so
+    a whole number read back as 3.0 is written as 3 and the checksum survives the round trip. A
+    fraction, a number too large to pass through a double unchanged, or anything JSON cannot hold
+    raises ValueError."""
     return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                       allow_nan=False)
 
 
 def head_checksum(head):
-    """The SHA-256 (hex) of the canonical JSON of every field of the head except `checksum`."""
     if not isinstance(head, dict):
         raise ValueError("a head is a JSON object, not %r" % (type(head).__name__,))
     fields = {key: value for key, value in head.items() if key != HEAD_CHECKSUM_FIELD}
@@ -185,7 +164,7 @@ def _canonical(value):
     raise ValueError("%r cannot be written as JSON" % (type(value).__name__,))
 
 
-# --- the store's paths (section 2.1) ------------------------------------------------------------
+# --- the store's paths ----------------------------------------------------------------------------
 
 STORE_ROOT = "etta"             # the collection whose documents are the record's directory entries
 PARTS_COLLECTION = "p"          # etta/<record id>/p holds the head and the slots
@@ -193,22 +172,20 @@ HEAD_NAME = "head"              # etta/<record id>/p/head
 
 
 def entry_path(rec):
-    """etta/<record id>: the learner's directory entry."""
+    """The learner's directory entry."""
     return "%s/%s" % (STORE_ROOT, _checked_record_id(rec))
 
 
 def parts_collection(rec):
-    """etta/<record id>/p: the collection a full listing reads."""
+    """The collection a full listing reads."""
     return "%s/%s/%s" % (STORE_ROOT, _checked_record_id(rec), PARTS_COLLECTION)
 
 
 def head_path(rec):
-    """etta/<record id>/p/head."""
     return "%s/%s" % (parts_collection(rec), HEAD_NAME)
 
 
 def slot_path(rec, slot):
-    """etta/<record id>/p/<slot id>."""
     if not is_slot_id(slot):
         raise ValueError("%r is not a slot id" % (slot,))
     return "%s/%s" % (parts_collection(rec), slot)
@@ -220,7 +197,7 @@ def _checked_record_id(rec):
     return rec
 
 
-# --- the names inside .etta-sync/ (section 4) -----------------------------------------------------
+# --- the names inside .etta-sync/ -----------------------------------------------------------------
 
 SYNC_DIR = partkeys.SYNC_DIR    # ".etta-sync", in the learner's folder; never carried or exported
 LINK_FILE = "link.json"         # artifact, record id, learner, this device's id and label, learned limits
@@ -245,27 +222,23 @@ RECORD_PAGE_PATH = OUT_PATH + "/" + RECORD_PAGE_FILE
 INCOMING_PATH = SYNC_DIR + "/" + INCOMING_DIR
 ASIDE_PATH = SYNC_DIR + "/" + ASIDE_DIR
 
-# The base.json field that lists the part keys this folder does not hold, because their part
-# failed its check on load (section 6.5). Saves leave those keys' entries untouched, and the
-# export names them in its left_out.
+# The base.json field that lists the part keys this folder does not hold, because their part failed
+# its check on load. Saves leave those keys' entries in the head untouched, and the export names
+# them in its left_out.
 BASE_NOT_HELD = "not_held"
 
 
 def sync_path(home, *names):
-    """The absolute path of .etta-sync/ in this folder, or of a file or folder inside it."""
     return os.path.join(home, SYNC_DIR, *names)
 
 
 def is_linked(home):
-    """Whether this folder is linked to a shared record: its .etta-sync/link.json exists.
-    A folder that is not linked behaves exactly as it did before the shared record existed."""
     return os.path.isfile(sync_path(home, LINK_FILE))
 
 
 def read_not_held(home):
-    """The part keys base.json marks as not held, sorted. An empty list when the folder is not
-    linked, has no base.json, or the file cannot be read: the folder's own files are then all
-    there is, and nothing is marked. Entries that are not part keys are ignored."""
+    """The part keys base.json marks as not held, sorted; none when the folder is not linked or
+    base.json cannot be read."""
     try:
         with open(sync_path(home, BASE_FILE), "rb") as handle:
             base = json.loads(handle.read().decode("utf-8"))
