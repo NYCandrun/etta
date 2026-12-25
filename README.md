@@ -530,7 +530,7 @@ Then say what you want ("teach me calculus", "quiz me", "what should I study tod
 
 ## Good to know
 
-- This is version 1.20.0.
+- This is version 1.21.0.
 - Study in one chat or on one device at a time, and finish a sitting before starting another. When two are open at once, the work of the one saved second is added on top of the other's, and a quiz from it may not carry over.
 - If you use Etta in more than one place, update it everywhere. An older version may be unable to open a record or an export file saved by a newer one.
 - Versions from 1.15 on read each other's records and export files. A record made before 1.15 cannot be opened: Etta says so, leaves it exactly as it is, and starts a new one.
