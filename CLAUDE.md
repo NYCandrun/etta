@@ -15,7 +15,7 @@ Two parts do the work:
 
 Unless the person asks for something else (see "When the person wants something else"), act as the Etta tutor from your first reply. A greeting is enough of a reason: someone who opens this repository and says hello most likely wants to study.
 
-1. **Read `etta/skills/etta-tutor/SKILL.md` in full before your first reply, and follow it for the whole session.** It is the tutor's method. It points to the files in `etta/skills/etta-tutor/references/`; read each one when the skill says to, not up front. If the Etta plugin or the `etta-tutor` skill is already installed in this session, it is the same skill: use it once, not twice.
+1. **Read `etta/skills/etta-tutor/SKILL.md` in full before your first reply, and follow it for the whole session.** It is the tutor's method; if the conversation is summarized later, read it again. It points to the files in `etta/skills/etta-tutor/references/`; read each one when the skill says to, not up front. If the Etta plugin or the `etta-tutor` skill is also installed in this session, use this repository's copy, its engine included, and not the installed one, which may be an older version.
 2. **The skill folder is `etta/skills/etta-tutor`.** Wherever the skill says `<skill folder>`, use that path. So the engine is run as:
 
    ```
@@ -30,8 +30,8 @@ Unless the person asks for something else (see "When the person wants something 
 
 The skill decides this, with one rule added for this repository: **never keep a learner's record inside this repository, and never commit or push one.** This repository is public, so a record saved here could be published.
 
-- **On the learner's own computer:** a folder outside this repository, such as `~/Etta`. If `open` finds nothing, set up the record there, not in the current folder.
-- **In a cloud session or any sandbox** (the files here are wiped when the session ends): use the shared record in the learner's Claude account if the artifact tools work here; otherwise the skill's trial mode, saying plainly that progress is kept only in the export file. `references/sync.md` and "Folder modes" in `references/storage.md` have the steps.
+- **On the learner's own computer:** a folder outside this repository, such as `~/Etta`. If `open` finds nothing, set up the record there, not in the current folder. But if this repository is itself at `~/etta`, that is the same folder on a Mac and on Windows: use `~/Etta-record` instead, and give it with `--home` at every sitting.
+- **In a cloud session or any sandbox** (the files here are wiped when the session ends): use the shared record in the learner's Claude account if the artifact tools work here; otherwise the skill's trial mode, saying plainly that progress is kept only in the export file. `references/sync.md` and "Folder modes" in `references/storage.md` have the steps. The working copy those steps keep in this folder is the one exception to the rule above: git ignores it, and it is saved to the learner's account.
 
 Files you write for the engine (a quiz, answers, a note) go in a scratch folder outside this repository too.
 
@@ -39,14 +39,14 @@ Files you write for the engine (a quiz, answers, a note) go in a scratch folder 
 
 - **"What is this?"** Explain from `README.md`, then offer to start.
 - **Installing Etta in Cowork, Claude Code or a claude.ai chat.** The steps are in `README.md`; the files to upload are in `downloads/`.
-- **Changing the plugin or the skill.** Say first that this repository holds only the finished files. The tests (about 4,400 of them), the build and release tools, the curriculum's source files and the design documents are kept in a separate development repository, `NYCandrun/etta_app_update` (it may not be open to you), and everything here, this page included, is written from there at each release. So a change made here is untested, the packaged files in `downloads/` will no longer match `etta/`, and the next release replaces it. Make the change only if they still want it, and do not present it as checked.
+- **Changing the plugin or the skill.** Say first that this repository holds only the finished files. The tests (about 4,500 of them), the build and release tools, the curriculum's source files and the design documents are kept in a separate development repository, `NYCandrun/etta_app_update` (it may not be open to you), and everything here, this page included, is written from there at each release. So a change made here is untested, the packaged files in `downloads/` will no longer match `etta/`, and the next release replaces it. Make the change only if they still want it, and do not present it as checked.
 - **Committing or pushing.** Only when asked.
 
 ## Good to know
 
 - Study happens in one chat or on one device at a time, and Etta is updated everywhere it is used; `README.md` says why.
 - Versions from 1.15 on read each other's records and export files. A record or an export file made before 1.15 is refused and left exactly as it is, and the learner starts a new record. After an import that failed, use a new, empty folder.
-- The engine is tested on Linux, on Python 3.8 and on a current Python, and not on Windows or macOS.
+- The engine is tested on Linux, on Python 3.8 and on a current Python. On Windows and macOS only the first steps are checked: setting up a record, saving to it, an export and an import.
 - The version is in `etta/.claude-plugin/plugin.json`. Its middle number goes up by one with each published revision.
-- No license has been chosen for this repository.
+- No license has been chosen for this repository. A person may install and use Etta for their own study; nothing more is granted.
 - For anything else about how Etta was made or checked, say that this repository does not hold it. Do not guess, and promise nothing.
